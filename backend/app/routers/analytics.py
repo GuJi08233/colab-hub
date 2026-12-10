@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -48,9 +48,10 @@ async def get_usage_history(
 
     grouped: dict[str, list[dict]] = {}
     for r in rows:
+        ts = r.sampled_at.replace(tzinfo=timezone.utc) if r.sampled_at.tzinfo is None else r.sampled_at
         grouped.setdefault(r.google_account_id, []).append(
             {
-                "t": r.sampled_at.isoformat(),
+                "t": ts.isoformat(),
                 "balance_cu": round(r.balance_cu, 3),
                 "rate_cu_per_hour": round(r.rate_cu_per_hour, 3),
                 "assignments_count": r.assignments_count,

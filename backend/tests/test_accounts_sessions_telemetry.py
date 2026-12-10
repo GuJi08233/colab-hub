@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.config import settings
+from app.database import get_session_factory
+from app.models import SessionMeta
 from app.services.demo_backend import demo_store
-from app.services.telemetry import compute_spend_since, telemetry_poller
+from app.services.telemetry import (
+    _decode_colab_json,
+    compute_spend_since,
+    parse_colab_resources_payload,
+    parse_vm_metrics_output,
+    telemetry_poller,
+)
 
 
 @pytest.mark.asyncio
@@ -138,3 +148,123 @@ def test_compute_spend_ignores_topups():
         (t0 + timedelta(hours=3), 182.5),  # spent 7.5
     ]
     assert compute_spend_since(samples, t0) == 17.5
+
+
+def test_colab_xssi_and_resources_payload_parsing():
+    raw = ")]}'\n" + (
+        '{"memory":{"totalBytes":"13616353280","freeBytes":"9321385984"},'
+        '"gpus":[{"name":"Tesla T4","memoryUsedBytes":"2147483648","memoryTotalBytes":"16106127360","gpuUtilization":47.5}],'
+        '"disks":[{"filesystem":{"label":"/content","totalBytes":"120903335936","usedBytes":"42949672960"}}]}'
+    )
+    decoded = _decode_colab_json(raw)
+    parsed = parse_colab_resources_payload(decoded)
+    assert parsed is not None
+    assert parsed["ram_total_gib"] == 12.68
+    assert parsed["ram_used_gib"] == 4.0
+    assert parsed["vram_used_gib"] == 2.0
+    assert parsed["vram_total_gib"] == 15.0
+    assert parsed["gpu_util_pct"] == 47.5
+    assert parsed["gpu_name"] == "Tesla T4"
+    assert parsed["vram_mib"] == 15360
+    assert parsed["disk_used_gib"] == 40.0
+    assert parsed["disk_total_gib"] == 112.6
+
+    # jupyter-resource-usage /api/metrics/v1 format
+    jru = parse_colab_resources_payload({"rss": 2 * (1024 ** 3), "limits": {"memory": {"rss": 16 * (1024 ** 3)}}})
+    assert jru is not None
+    assert jru["ram_used_gib"] == 2.0
+    assert jru["ram_total_gib"] == 16.0
+
+    # Empty/unrecognized returns None so SSH fallback triggers
+    assert parse_colab_resources_payload({}) is None
+
+
+def test_parse_vm_metrics_output():
+    out = (
+        "some banner\n"
+        '__CH_METRICS__{"ram_used_gib":3.5,"ram_total_gib":12.67,"vram_used_gib":4.2,"vram_total_gib":15.0,'
+        '"gpu_util_pct":63.0,"disk_used_gib":38.1,"disk_total_gib":112.6,"gpu_name":"Tesla T4","vram_mib":15360}\n'
+    )
+    m = parse_vm_metrics_output(out)
+    assert m is not None
+    assert m["ram_used_gib"] == 3.5
+    assert m["vram_total_gib"] == 15.0
+    assert m["gpu_util_pct"] == 63.0
+    assert m["gpu_name"] == "Tesla T4"
+    assert m["vram_mib"] == 15360
+
+
+@pytest.mark.asyncio
+async def test_telemetry_ssh_fallback_db_hydration_and_refresh_api(client):
+    demo_store.reset()
+    r = await client.post(
+        "/api/v1/auth/setup",
+        json={"username": "admin", "password": "AdminPassword123!"},
+    )
+    assert r.status_code == 201
+    await telemetry_poller.poll_once()
+
+    sessions = (await client.get("/api/v1/sessions")).json()
+    target = next(s for s in sessions if s["accelerator"] == "T4")
+    ep = target["endpoint"]
+
+    # Manual refresh endpoint works in demo mode & returns UTC ISO sampled_at
+    ref = await client.post(f"/api/v1/sessions/{ep}/telemetry/refresh")
+    assert ref.status_code == 200
+    assert ref.json()["ok"] is True
+    assert ref.json()["latest_metrics"]["ram_total_gib"] > 0
+
+    # Clear in-memory cache (simulates VPS container restart) and verify DB hydration
+    telemetry_poller._latest_metrics.pop(ep, None)
+    detail = (await client.get(f"/api/v1/sessions/{ep}")).json()
+    assert detail["latest_metrics"] is not None
+    assert detail["latest_metrics"]["ram_total_gib"] > 0
+    assert detail["latest_metrics"]["sampled_at"].endswith("+00:00")
+    listed = (await client.get("/api/v1/sessions")).json()
+    listed_t4 = next(s for s in listed if s["endpoint"] == ep)
+    assert listed_t4["latest_metrics"] is not None
+
+    # Verify non-demo HTTP 404 -> SSH probe fallback + GPU metadata backfill
+    factory = get_session_factory()
+    async with factory() as db:
+        from sqlalchemy import select
+
+        meta = (await db.execute(select(SessionMeta).where(SessionMeta.endpoint == ep))).scalar_one()
+        meta.gpu_name = None
+        meta.vram_mib = None
+        await db.commit()
+
+        fake_ssh_stdout = (
+            '__CH_METRICS__{"ram_used_gib":5.1,"ram_total_gib":12.67,"vram_used_gib":6.4,"vram_total_gib":15.0,'
+            '"gpu_util_pct":78.5,"disk_used_gib":41.2,"disk_total_gib":112.6,"gpu_name":"Tesla T4","vram_mib":15360}\n'
+        )
+        old_demo = settings.demo_mode
+        settings.demo_mode = False
+        try:
+            with (
+                patch(
+                    "app.services.telemetry.colab_manager.ensure_fresh_proxy",
+                    new=AsyncMock(return_value=("https://mock-runtime.colab.googleusercontent.com", "tok")),
+                ),
+                patch(
+                    "app.services.telemetry._fetch_http_proxy_telemetry_sync",
+                    return_value=(None, 42.5, False, True, True, "/api/colab/resources HTTP 404"),
+                ),
+                patch(
+                    "app.services.telemetry.ssh_mux.run_command_with_proxy",
+                    new=AsyncMock(return_value=(0, fake_ssh_stdout, "")),
+                ),
+            ):
+                sample = await telemetry_poller.collect_session_metrics(db, meta, force=True)
+                await db.commit()
+        finally:
+            settings.demo_mode = old_demo
+
+        assert sample is not None
+        assert sample["source"] == "ssh"
+        assert sample["ram_used_gib"] == 5.1
+        assert sample["vram_used_gib"] == 6.4
+        assert sample["gpu_util_pct"] == 78.5
+        assert sample["proxy_latency_ms"] == 42.5
+        assert meta.gpu_name == "Tesla T4"
+        assert meta.vram_mib == 15360

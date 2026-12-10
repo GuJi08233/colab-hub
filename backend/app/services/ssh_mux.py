@@ -173,6 +173,21 @@ class SSHMuxManager:
             self._locks[endpoint] = lock
         return lock
 
+    async def get_connection_with_proxy(
+        self, endpoint: str, runtime_url: str, proxy_token: str
+    ) -> asyncssh.SSHClientConnection:
+        async with self._lock_for(endpoint):
+            existing = self._conns.get(endpoint)
+            if existing is not None and existing.is_alive():
+                return existing.conn
+            if existing is not None:
+                await existing.close()
+                self._conns.pop(endpoint, None)
+
+            managed = await self._connect_ws_ssh(endpoint, runtime_url, proxy_token)
+            self._conns[endpoint] = managed
+            return managed.conn
+
     async def get_connection(self, db: AsyncSession, endpoint: str) -> asyncssh.SSHClientConnection:
         async with self._lock_for(endpoint):
             existing = self._conns.get(endpoint)
@@ -311,6 +326,28 @@ class SSHMuxManager:
             h.listener = listener
             h.local_port = listener.get_port()
 
+    async def recycle_connection_with_proxy(
+        self, endpoint: str, runtime_url: str, proxy_token: str
+    ) -> asyncssh.SSHClientConnection:
+        """Force-close a stale/exhausted SSH connection and reconnect using a known proxy URL/token."""
+        async with self._lock_for(endpoint):
+            handles = [h for h in self._forwards.values() if h.endpoint == endpoint]
+            for h in handles:
+                try:
+                    h.listener.close()
+                except Exception:
+                    pass
+
+            existing = self._conns.pop(endpoint, None)
+            if existing is not None:
+                await existing.close()
+
+            managed = await self._connect_ws_ssh(endpoint, runtime_url, proxy_token)
+            self._conns[endpoint] = managed
+            if handles:
+                await self._rebind_forwards_for_endpoint(endpoint, managed.conn)
+            return managed.conn
+
     async def recycle_connection(
         self, db: AsyncSession, endpoint: str
     ) -> asyncssh.SSHClientConnection:
@@ -340,17 +377,47 @@ class SSHMuxManager:
                 await self._rebind_forwards_for_endpoint(endpoint, managed.conn)
             return managed.conn
 
+    async def _exec_on_conn(
+        self, conn: asyncssh.SSHClientConnection, command: str, timeout: float
+    ) -> tuple[int, str, str]:
+        """Run a command and always close the SSH channel cleanly (even on timeout)."""
+        proc = await conn.create_process(command)
+        try:
+            stdout_data, stderr_data = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return int(proc.exit_status or 0), str(stdout_data or ""), str(stderr_data or "")
+        finally:
+            try:
+                proc.close()
+                await asyncio.wait_for(proc.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+
+    async def run_command_with_proxy(
+        self,
+        endpoint: str,
+        runtime_url: str,
+        proxy_token: str,
+        command: str,
+        timeout: float = 12.0,
+    ) -> tuple[int, str, str]:
+        conn = await self.get_connection_with_proxy(endpoint, runtime_url, proxy_token)
+        try:
+            return await self._exec_on_conn(conn, command, timeout)
+        except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
+            logger.warning("SSH run_command_with_proxy failed on %s (%s); recycling connection once", endpoint, exc)
+            conn = await self.recycle_connection_with_proxy(endpoint, runtime_url, proxy_token)
+            return await self._exec_on_conn(conn, command, timeout)
+
     async def run_command(
         self, db: AsyncSession, endpoint: str, command: str, timeout: float = 20.0
     ) -> tuple[int, str, str]:
         conn = await self.get_connection(db, endpoint)
         try:
-            res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
+            return await self._exec_on_conn(conn, command, timeout)
         except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
             logger.warning("SSH run_command failed on %s (%s); recycling connection once", endpoint, exc)
             conn = await self.recycle_connection(db, endpoint)
-            res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
-        return int(res.exit_status or 0), str(res.stdout or ""), str(res.stderr or "")
+            return await self._exec_on_conn(conn, command, timeout)
 
     async def open_pty(
         self,

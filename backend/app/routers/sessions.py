@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -69,7 +69,36 @@ def _uptime_seconds(meta: SessionMeta) -> int:
     return max(0, int((end - start).total_seconds()))
 
 
-def serialize_session(meta: SessionMeta, account_email: str | None = None) -> dict:
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _serialize_metric_row(s: MetricSample) -> dict:
+    return {
+        "sampled_at": _iso_utc(s.sampled_at),
+        "ram_used_gib": s.ram_used_gib,
+        "ram_total_gib": s.ram_total_gib,
+        "vram_used_gib": s.vram_used_gib,
+        "vram_total_gib": s.vram_total_gib,
+        "gpu_util_pct": s.gpu_util_pct,
+        "disk_used_gib": s.disk_used_gib,
+        "disk_total_gib": s.disk_total_gib,
+        "proxy_latency_ms": s.proxy_latency_ms,
+        "kernel_busy": s.kernel_busy,
+    }
+
+
+def serialize_session(
+    meta: SessionMeta,
+    account_email: str | None = None,
+    *,
+    latest_metric_fallback: dict | None = None,
+) -> dict:
+    latest = telemetry_poller.get_latest_metric(meta.endpoint) or latest_metric_fallback
     return {
         "id": meta.id,
         "endpoint": meta.endpoint,
@@ -96,13 +125,14 @@ def serialize_session(meta: SessionMeta, account_email: str | None = None) -> di
         "max_runtime_min": meta.max_runtime_min,
         "spend_cap_cu": meta.spend_cap_cu,
         "watchdog_armed": meta.watchdog_armed,
-        "watchdog_deadline_at": meta.watchdog_deadline_at.isoformat() if meta.watchdog_deadline_at else None,
+        "watchdog_deadline_at": _iso_utc(meta.watchdog_deadline_at),
         "pinned_logs": list(meta.pinned_logs or []),
         "colab_url": build_colab_browser_url(meta.endpoint),
-        "latest_metrics": telemetry_poller.get_latest_metric(meta.endpoint),
-        "created_at": meta.created_at.isoformat() if meta.created_at else None,
-        "started_at": meta.started_at.isoformat() if meta.started_at else None,
-        "stopped_at": meta.stopped_at.isoformat() if meta.stopped_at else None,
+        "latest_metrics": latest,
+        "telemetry_error": telemetry_poller.get_last_error(meta.endpoint),
+        "created_at": _iso_utc(meta.created_at),
+        "started_at": _iso_utc(meta.started_at),
+        "stopped_at": _iso_utc(meta.stopped_at),
     }
 
 
@@ -134,7 +164,31 @@ async def list_sessions(
         a.id: a.email
         for a in (await db.execute(select(GoogleAccount))).scalars().all()
     }
-    return [serialize_session(r, acc_map.get(r.google_account_id)) for r in rows]
+    missing_eps = [r.endpoint for r in rows if telemetry_poller.get_latest_metric(r.endpoint) is None]
+    fallback_metrics: dict[str, dict] = {}
+    if missing_eps:
+        latest_ids_subq = (
+            select(func.max(MetricSample.id).label("max_id"))
+            .where(MetricSample.endpoint.in_(missing_eps))
+            .group_by(MetricSample.endpoint)
+            .subquery()
+        )
+        m_rows = (
+            await db.execute(
+                select(MetricSample).where(MetricSample.id.in_(select(latest_ids_subq.c.max_id)))
+            )
+        ).scalars().all()
+        for mr in m_rows:
+            fallback_metrics[mr.endpoint] = _serialize_metric_row(mr)
+
+    return [
+        serialize_session(
+            r,
+            acc_map.get(r.google_account_id),
+            latest_metric_fallback=fallback_metrics.get(r.endpoint),
+        )
+        for r in rows
+    ]
 
 
 @router.get("/taxonomy")
@@ -233,23 +287,39 @@ async def get_session(
         .limit(metric_limit)
     )
     samples = list(reversed(list(m_res.scalars().all())))
-    data = serialize_session(meta, acc.email if acc else None)
-    data["metrics_history"] = [
-        {
-            "sampled_at": s.sampled_at.isoformat(),
-            "ram_used_gib": s.ram_used_gib,
-            "ram_total_gib": s.ram_total_gib,
-            "vram_used_gib": s.vram_used_gib,
-            "vram_total_gib": s.vram_total_gib,
-            "gpu_util_pct": s.gpu_util_pct,
-            "disk_used_gib": s.disk_used_gib,
-            "disk_total_gib": s.disk_total_gib,
-            "proxy_latency_ms": s.proxy_latency_ms,
-            "kernel_busy": s.kernel_busy,
-        }
-        for s in samples
-    ]
+    history = [_serialize_metric_row(s) for s in samples]
+    data = serialize_session(
+        meta,
+        acc.email if acc else None,
+        latest_metric_fallback=history[-1] if history else None,
+    )
+    data["metrics_history"] = history
     return data
+
+
+@router.post("/{endpoint}/telemetry/refresh")
+async def refresh_session_telemetry(
+    endpoint: str,
+    _principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    res = await db.execute(select(SessionMeta).where(SessionMeta.endpoint == endpoint))
+    meta = res.scalar_one_or_none()
+    if meta is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    if meta.status == "stopped":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session is stopped")
+
+    sample = await telemetry_poller.collect_session_metrics(
+        db, meta, allow_kernel_fallback=True, force=True
+    )
+    await db.commit()
+    return {
+        "ok": sample is not None,
+        "endpoint": endpoint,
+        "latest_metrics": sample,
+        "telemetry_error": telemetry_poller.get_last_error(endpoint),
+    }
 
 
 @router.patch("/{endpoint}")

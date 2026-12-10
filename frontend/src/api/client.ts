@@ -82,6 +82,7 @@ export interface RuntimeMetrics {
   disk_total_gib: number;
   proxy_latency_ms?: number | null;
   kernel_busy: boolean;
+  source?: string;
 }
 
 export interface SessionItem {
@@ -114,6 +115,7 @@ export interface SessionItem {
   pinned_logs: string[];
   colab_url: string;
   latest_metrics?: RuntimeMetrics | null;
+  telemetry_error?: string | null;
   metrics_history?: RuntimeMetrics[];
   created_at?: string | null;
   started_at?: string | null;

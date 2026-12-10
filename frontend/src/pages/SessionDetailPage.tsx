@@ -65,6 +65,38 @@ export function SessionDetailPage() {
     enabled: !!endpoint,
   });
 
+  // Telemetry on-demand probe state
+  const [telemetryRefreshing, setTelemetryRefreshing] = useState(false);
+  const autoTelemetryProbedRef = useRef<string>("");
+
+  const refreshTelemetry = async () => {
+    if (!endpoint || telemetryRefreshing) return;
+    setTelemetryRefreshing(true);
+    try {
+      await apiFetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/telemetry/refresh`, {
+        method: "POST",
+      });
+      await refetch();
+    } catch {
+      await refetch();
+    } finally {
+      setTelemetryRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      tab === "telemetry" &&
+      session &&
+      session.status !== "stopped" &&
+      !session.latest_metrics &&
+      autoTelemetryProbedRef.current !== endpoint
+    ) {
+      autoTelemetryProbedRef.current = endpoint;
+      void refreshTelemetry();
+    }
+  }, [tab, endpoint, session]);
+
   // Meta / guardrail form state
   const [alias, setAlias] = useState("");
   const [groupName, setGroupName] = useState("default");
@@ -470,12 +502,18 @@ export function SessionDetailPage() {
   };
 
   const chartPoints = (session?.metrics_history || []).map((m) => ({
-    t: m.sampled_at ? new Date(m.sampled_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "",
+    t: m.sampled_at
+      ? new Date(m.sampled_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      : "",
     ram: m.ram_used_gib,
     vram: m.vram_used_gib,
-    gpu: m.gpu_util_pct ?? 0,
+    gpu: m.gpu_util_pct ?? null,
     disk: m.disk_used_gib,
   }));
+  const latestMetrics = session?.latest_metrics || null;
+  const isGpuSession = Boolean(
+    session && !["NONE", "CPU", ""].includes((session.accelerator || "NONE").toUpperCase())
+  );
 
   const lossSeriesKeys = Object.keys(logData?.metric_series || {});
   const lossMerged = (() => {
@@ -595,28 +633,151 @@ export function SessionDetailPage() {
       {/* TAB 1: TELEMETRY & GUARDRAILS */}
       {tab === "telemetry" && (
         <div className="space-y-4">
+          {/* Telemetry status & manual refresh bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/70 px-3.5 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/60">
+            <div className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
+              <span className="font-medium text-slate-700 dark:text-slate-200">实时硬件遥测</span>
+              {session?.gpu_name && <Badge tone="indigo">{session.gpu_name}</Badge>}
+              {latestMetrics?.source && (
+                <Badge tone="slate">来源: {latestMetrics.source.toUpperCase()}</Badge>
+              )}
+              {latestMetrics && (
+                <Badge tone={latestMetrics.kernel_busy ? "amber" : "emerald"}>
+                  内核: {latestMetrics.kernel_busy ? "busy" : "idle"}
+                </Badge>
+              )}
+              {latestMetrics?.proxy_latency_ms != null && (
+                <span className="font-mono text-[11px]">延迟 {latestMetrics.proxy_latency_ms} ms</span>
+              )}
+              {latestMetrics?.sampled_at && (
+                <span className="text-[11px]">
+                  更新于 {new Date(latestMetrics.sampled_at).toLocaleTimeString()}（共 {chartPoints.length} 点）
+                </span>
+              )}
+              {!latestMetrics && session?.telemetry_error && (
+                <span className="text-amber-400" title={session.telemetry_error}>
+                  采集重试中: {session.telemetry_error.slice(0, 90)}
+                </span>
+              )}
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={refreshTelemetry}
+              disabled={telemetryRefreshing || session?.status === "stopped"}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${telemetryRefreshing ? "animate-spin" : ""}`} />
+              {telemetryRefreshing ? "采集中..." : "立即采集"}
+            </Button>
+          </div>
+
           <div className="grid gap-4 md:grid-cols-2">
             {[
-              { title: "系统内存 RAM (GiB)", key: "ram", color: "#38bdf8", cur: session?.latest_metrics ? `${session.latest_metrics.ram_used_gib} / ${session.latest_metrics.ram_total_gib} GiB` : "--" },
-              { title: "显存 GPU VRAM (GiB)", key: "vram", color: "#a78bfa", cur: session?.latest_metrics ? `${session.latest_metrics.vram_used_gib} / ${session.latest_metrics.vram_total_gib} GiB` : "--" },
-              { title: "GPU 算力利用率 (%)", key: "gpu", color: "#34d399", cur: session?.latest_metrics?.gpu_util_pct != null ? `${session.latest_metrics.gpu_util_pct}%` : "--" },
-              { title: "磁盘占用 Disk (GiB)", key: "disk", color: "#f59e0b", cur: session?.latest_metrics ? `${session.latest_metrics.disk_used_gib} / ${session.latest_metrics.disk_total_gib} GiB` : "--" },
+              {
+                title: "系统内存 RAM (GiB)",
+                key: "ram",
+                unit: "GiB",
+                color: "#38bdf8",
+                barColor: "bg-sky-500",
+                pct: latestMetrics?.ram_total_gib ? (latestMetrics.ram_used_gib / latestMetrics.ram_total_gib) * 100 : null,
+                domainMax: latestMetrics?.ram_total_gib ? Math.ceil(latestMetrics.ram_total_gib) : undefined,
+                cur: latestMetrics
+                  ? `${latestMetrics.ram_used_gib} / ${latestMetrics.ram_total_gib} GiB`
+                  : "--",
+              },
+              {
+                title: "显存 GPU VRAM (GiB)",
+                key: "vram",
+                unit: "GiB",
+                color: "#a78bfa",
+                barColor: "bg-violet-500",
+                pct: latestMetrics?.vram_total_gib ? (latestMetrics.vram_used_gib / latestMetrics.vram_total_gib) * 100 : null,
+                domainMax: latestMetrics?.vram_total_gib ? Math.ceil(latestMetrics.vram_total_gib) : undefined,
+                cur: latestMetrics
+                  ? latestMetrics.vram_total_gib > 0 || isGpuSession
+                    ? `${latestMetrics.vram_used_gib} / ${latestMetrics.vram_total_gib} GiB`
+                    : "无 GPU"
+                  : "--",
+              },
+              {
+                title: "GPU 算力利用率 (%)",
+                key: "gpu",
+                unit: "%",
+                color: "#34d399",
+                barColor: "bg-emerald-500",
+                pct: latestMetrics?.gpu_util_pct != null ? latestMetrics.gpu_util_pct : null,
+                domainMax: 100,
+                cur:
+                  latestMetrics?.gpu_util_pct != null
+                    ? `${latestMetrics.gpu_util_pct}%`
+                    : latestMetrics && !isGpuSession
+                    ? "无 GPU"
+                    : "--",
+              },
+              {
+                title: "磁盘占用 Disk (GiB)",
+                key: "disk",
+                unit: "GiB",
+                color: "#f59e0b",
+                barColor: "bg-amber-500",
+                pct: latestMetrics?.disk_total_gib ? (latestMetrics.disk_used_gib / latestMetrics.disk_total_gib) * 100 : null,
+                domainMax: latestMetrics?.disk_total_gib ? Math.ceil(latestMetrics.disk_total_gib) : undefined,
+                cur: latestMetrics
+                  ? `${latestMetrics.disk_used_gib} / ${latestMetrics.disk_total_gib} GiB`
+                  : "--",
+              },
             ].map((c) => (
               <Card key={c.key}>
-                <div className="mb-2 flex items-center justify-between text-xs">
+                <div className="mb-1.5 flex items-center justify-between text-xs">
                   <span className="font-semibold">{c.title}</span>
-                  <span className="font-mono text-slate-400">{c.cur}</span>
+                  <span className="font-mono text-slate-500 dark:text-slate-300">
+                    {c.cur}
+                    {c.pct != null ? ` (${Math.round(c.pct)}%)` : ""}
+                  </span>
                 </div>
+                {c.pct != null && (
+                  <div className="mb-2">
+                    <ProgressBar pct={c.pct} color={c.barColor} />
+                  </div>
+                )}
                 <div className="h-44 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={chartPoints}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.3} />
-                      <XAxis dataKey="t" tick={{ fontSize: 10, fill: "#94a3b8" }} />
-                      <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} />
-                      <Tooltip contentStyle={{ backgroundColor: "#0f172a", border: "1px solid #334155", fontSize: 11 }} />
-                      <Line type="monotone" dataKey={c.key} stroke={c.color} strokeWidth={2} dot={false} />
-                    </LineChart>
-                  </ResponsiveContainer>
+                  {chartPoints.length === 0 ? (
+                    <div className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-700/60 text-xs text-slate-500">
+                      {telemetryRefreshing
+                        ? "正在从 Colab VM 采集硬件遥测..."
+                        : session?.status === "stopped"
+                        ? "会话已停止，无遥测采样数据"
+                        : "暂无采样点，点击右上角「立即采集」获取"}
+                    </div>
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={chartPoints} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.3} />
+                        <XAxis dataKey="t" tick={{ fontSize: 10, fill: "#94a3b8" }} minTickGap={24} />
+                        <YAxis
+                          width={40}
+                          tick={{ fontSize: 10, fill: "#94a3b8" }}
+                          domain={c.domainMax != null ? [0, c.domainMax] : [0, "auto"]}
+                        />
+                        <Tooltip
+                          formatter={(val: any) =>
+                            val == null ? ["--", c.title] : [`${val} ${c.unit}`, c.title]
+                          }
+                          contentStyle={{ backgroundColor: "#0f172a", border: "1px solid #334155", fontSize: 11 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey={c.key}
+                          stroke={c.color}
+                          strokeWidth={2}
+                          dot={chartPoints.length <= 2 ? { r: 3, fill: c.color } : false}
+                          activeDot={{ r: 4 }}
+                          connectNulls
+                          isAnimationActive={false}
+                        />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  )}
                 </div>
               </Card>
             ))}
