@@ -1,0 +1,21 @@
+services:
+  colab-hub:
+    # 可直接拉取 GitHub Actions 自动发布的 GHCR 镜像，或本地 docker compose up -d --build
+    image: "${COLAB_HUB_IMAGE:-ghcr.io/guji08233/colab-hub:latest}"
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: colab-hub
+    restart: unless-stopped
+    # Bind loopback only — expose publicly through Caddy or Nginx HTTPS reverse proxy
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      # Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+      COLAB_HUB_SECRET_KEY: "${COLAB_HUB_SECRET_KEY:-}"
+      COLAB_HUB_PUBLIC_ORIGIN: "${COLAB_HUB_PUBLIC_ORIGIN:-https://colab.example.com}"
+      COLAB_HUB_COOKIE_SECURE: "auto"
+      COLAB_HUB_DEMO_MODE: "${COLAB_HUB_DEMO_MODE:-false}"
+      COLAB_HUB_DATA_DIR: "/data"

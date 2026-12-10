@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  backend:
+    name: Backend Lint & Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --dev
+      - name: Lint (Ruff)
+        working-directory: backend
+        run: uv run ruff check --select F,E9 app tests
+      - name: Build frontend for SPA E2E test
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build frontend dist
+        working-directory: frontend
+        run: npm install --no-audit --no-fund && npm run build
+      - name: Run pytest
+        working-directory: backend
+        run: uv run pytest -v
+
+  frontend:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: frontend
+        run: npm install --no-audit --no-fund && npm run build

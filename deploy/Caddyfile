@@ -1,0 +1,11 @@
+# Caddy 自动申请 HTTPS 证书并反代到本机 Colab Hub（支持 WebSocket 与 SSE）
+colab.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+    }
+}

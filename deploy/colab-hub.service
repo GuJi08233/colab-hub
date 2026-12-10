@@ -1,0 +1,23 @@
+[Unit]
+Description=Colab Hub - VPS Web Control Panel for Google Colab
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=colabhub
+Group=colabhub
+WorkingDirectory=/opt/colab-hub/backend
+EnvironmentFile=-/opt/colab-hub/.env
+Environment=COLAB_HUB_HOST=127.0.0.1
+Environment=COLAB_HUB_PORT=8000
+Environment=COLAB_HUB_DATA_DIR=/var/lib/colab-hub
+Environment=COLAB_HUB_FRONTEND_DIST_DIR=/opt/colab-hub/frontend/dist
+ExecStart=/opt/colab-hub/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
