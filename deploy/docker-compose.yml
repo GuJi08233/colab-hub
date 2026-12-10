@@ -1,21 +1,87 @@
+# Colab Hub 生产级 Docker Compose 配置
+#
+# 模式一（VPS 已有 Nginx / 宝塔 / 1Panel / NPM）：
+#   docker compose pull && docker compose up -d
+#   然后把你的反向代理指向 http://127.0.0.1:8000（开启 WebSocket 支持）
+#
+# 模式二（全新 VPS，一键自动申请 HTTPS 证书并上线）：
+#   先确保域名 A 记录已解析到 VPS 公网 IP 且开放 80/443 端口，然后执行：
+#   docker compose --profile caddy pull && docker compose --profile caddy up -d
+
 services:
   colab-hub:
-    # 可直接拉取 GitHub Actions 自动发布的 GHCR 镜像，或本地 docker compose up -d --build
     image: "${COLAB_HUB_IMAGE:-ghcr.io/guji08233/colab-hub:latest}"
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
     container_name: colab-hub
     restart: unless-stopped
-    # Bind loopback only — expose publicly through Caddy or Nginx HTTPS reverse proxy
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    # 仅绑定本机回环地址，防止未鉴权/明文端口直接暴露到公网
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${COLAB_HUB_BIND_IP:-127.0.0.1}:${COLAB_HUB_BIND_PORT:-8000}:8000"
     volumes:
       - ./data:/data
     environment:
-      # Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(48))"
-      COLAB_HUB_SECRET_KEY: "${COLAB_HUB_SECRET_KEY:-}"
-      COLAB_HUB_PUBLIC_ORIGIN: "${COLAB_HUB_PUBLIC_ORIGIN:-https://colab.example.com}"
-      COLAB_HUB_COOKIE_SECURE: "auto"
-      COLAB_HUB_DEMO_MODE: "${COLAB_HUB_DEMO_MODE:-false}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 强随机密钥：用于 JWT 会话签名和数据库内 Google OAuth Token / Webhook 密钥加密
+      # 务必固定填写，否则重建容器后若未挂载 /data 将导致已存凭据无法解密
+      COLAB_HUB_SECRET_KEY: "${COLAB_HUB_SECRET_KEY:?请在 .env 中配置 COLAB_HUB_SECRET_KEY}"
+      # 公网访问源地址（不含末尾斜杠），用于反代 CSRF Origin 校验
+      COLAB_HUB_PUBLIC_ORIGIN: "${COLAB_HUB_PUBLIC_ORIGIN:-https://${COLAB_HUB_DOMAIN:-colab.example.com}}"
+      # auto: 识别反代 X-Forwarded-Proto=https 时自动给 Cookie 加 Secure 属性
+      COLAB_HUB_COOKIE_SECURE: "${COLAB_HUB_COOKIE_SECURE:-auto}"
+      COLAB_HUB_COOKIE_SAMESITE: "${COLAB_HUB_COOKIE_SAMESITE:-lax}"
+      COLAB_HUB_JWT_EXPIRE_MINUTES: "${COLAB_HUB_JWT_EXPIRE_MINUTES:-10080}"
       COLAB_HUB_DATA_DIR: "/data"
+      COLAB_HUB_DEMO_MODE: "${COLAB_HUB_DEMO_MODE:-false}"
+      COLAB_HUB_POLL_INTERVAL_ACTIVE_SEC: "${COLAB_HUB_POLL_INTERVAL_ACTIVE_SEC:-15}"
+      COLAB_HUB_POLL_INTERVAL_IDLE_SEC: "${COLAB_HUB_POLL_INTERVAL_IDLE_SEC:-60}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - colab-hub-net
+
+  # 可选内置 Caddy 自动 HTTPS 反向代理（通过 --profile caddy 启用）
+  caddy:
+    image: caddy:2-alpine
+    container_name: colab-hub-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      colab-hub:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      COLAB_HUB_DOMAIN: "${COLAB_HUB_DOMAIN:?启用 --profile caddy 时请在 .env 中配置 COLAB_HUB_DOMAIN}"
+      COLAB_HUB_UPSTREAM: "colab-hub:8000"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - colab-hub-net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  colab-hub-net:
+    driver: bridge

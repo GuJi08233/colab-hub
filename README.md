@@ -38,16 +38,31 @@ COLAB_HUB_DEMO_MODE=true uv run colab-hub --host 127.0.0.1 --port 8000
 
 ## VPS 生产部署
 
-### 方式一：Docker Compose（推荐）
+### 方式一：Docker Compose（推荐，免源码编译）
 
 ```bash
-cp .env.example deploy/.env
-# 编辑 deploy/.env 填入 COLAB_HUB_SECRET_KEY 与 COLAB_HUB_PUBLIC_ORIGIN
-cd deploy
-docker compose up -d --build
+mkdir -p ~/colab-hub/data && cd ~/colab-hub
+curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/Caddyfile
+curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/.env.example
+cp .env.example .env
+# 编辑 .env，填写 COLAB_HUB_SECRET_KEY、COLAB_HUB_DOMAIN 与 COLAB_HUB_PUBLIC_ORIGIN
 ```
 
-然后参考 [deploy/Caddyfile](deploy/Caddyfile) 或 [deploy/nginx.conf](deploy/nginx.conf) 将域名 HTTPS 反代至 `127.0.0.1:8000`。
+- **全新 VPS（无宿主机 Nginx，一键自动申请 HTTPS 证书）**：
+  ```bash
+  docker compose --profile caddy pull && docker compose --profile caddy up -d
+  ```
+- **VPS 已有 Nginx / 宝塔 / 1Panel / NPM**：
+  ```bash
+  docker compose pull && docker compose up -d
+  ```
+  然后将宿主机反向代理指向 `http://127.0.0.1:8000` 并开启 WebSocket 支持（参考 [deploy/nginx.conf](deploy/nginx.conf)）。
+
+如需从本地源码构建镜像，可叠加 [deploy/docker-compose.build.yml](deploy/docker-compose.build.yml)：
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
+```
 
 ### 方式二：原生 Linux `systemd`
 

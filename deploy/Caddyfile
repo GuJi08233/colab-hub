@@ -1,8 +1,15 @@
-# Caddy 自动申请 HTTPS 证书并反代到本机 Colab Hub（支持 WebSocket 与 SSE）
-colab.example.com {
+# Caddy 自动申请 HTTPS 证书并反代到 Colab Hub（支持 WebSocket、SSE 与 /p/ 域名路径转发）
+# 使用 --profile caddy 时由 docker-compose.yml 自动注入环境变量：
+#   COLAB_HUB_DOMAIN   = 你的域名（如 colab.example.com）
+#   COLAB_HUB_UPSTREAM = colab-hub:8000（宿主机直装 Caddy 时默认 127.0.0.1:8000）
+{$COLAB_HUB_DOMAIN:colab.example.com} {
     encode zstd gzip
 
-    reverse_proxy 127.0.0.1:8000 {
+    request_body {
+        max_size 110MB
+    }
+
+    reverse_proxy {$COLAB_HUB_UPSTREAM:127.0.0.1:8000} {
         flush_interval -1
         header_up X-Forwarded-Proto {scheme}
         header_up X-Forwarded-Host {host}
