@@ -1,0 +1,147 @@
+# ==============================================================================
+# Colab Hub 完整版 Docker Compose（含全参数中文注释、日志轮转、安全加固与可选 Caddy）
+# ==============================================================================
+#
+# 用法一：仅启动 Colab Hub（宿主机已有 Nginx / 宝塔 / 1Panel / NPM 反代）
+#   docker compose -f docker-compose.full.yml pull
+#   docker compose -f docker-compose.full.yml up -d
+#
+# 用法二：同时启动内置 Caddy 自动申请 HTTPS 证书（全新 VPS 推荐）
+#   前提：域名 A 记录已指向 VPS 公网 IP，且防火墙放行 80 / 443 端口；同目录放置 Caddyfile 与 .env
+#   docker compose -f docker-compose.full.yml --profile caddy pull
+#   docker compose -f docker-compose.full.yml --profile caddy up -d
+#
+# 提示：下方所有 ${变量:-默认值} 都可以在同目录的 .env 文件中覆盖，不建 .env 也能按默认值直接运行。
+
+services:
+  colab-hub:
+    # Docker 镜像地址；如需锁死某个版本可改为 ghcr.io/guji08233/colab-hub:v0.1.0
+    image: "${COLAB_HUB_IMAGE:-ghcr.io/guji08233/colab-hub:latest}"
+    container_name: colab-hub
+    restart: unless-stopped
+    # 启用 tini 作为 PID 1，正确回收子进程、避免僵尸进程
+    init: true
+    # 禁止容器内进程通过 setuid 等方式提权
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 默认仅绑定 127.0.0.1:8000，防止未经过 HTTPS 反代的明文端口暴露在公网
+      # 如在局域网或 Tailscale 内网直接访问，可在 .env 中把 COLAB_HUB_BIND_IP 改为对应内网 IP
+      - "${COLAB_HUB_BIND_IP:-127.0.0.1}:${COLAB_HUB_BIND_PORT:-8000}:8000"
+    volumes:
+      # 持久化目录，包含：
+      #   - /data/colab_hub.db : SQLite 数据库（用户、加密后的 Google OAuth 凭据、用量历史、审计日志等）
+      #   - /data/.secret_key  : 未设置 COLAB_HUB_SECRET_KEY 时自动生成的持久化加密密钥
+      - ./data:/data
+    environment:
+      # ---------------- 基础与时区 ----------------
+      # 容器时区，影响日志时间戳和按“今日”统计的零点切分（默认北京时间）
+      TZ: "${TZ:-Asia/Shanghai}"
+
+      # 面板标题名称（显示在接口状态与页面）
+      COLAB_HUB_APP_NAME: "${COLAB_HUB_APP_NAME:-Colab Hub}"
+
+      # 容器内数据目录路径（必须与上方 volumes 挂载目标一致，一般无需改动）
+      COLAB_HUB_DATA_DIR: "/data"
+
+      # ---------------- 安全与加密 ----------------
+      # 强随机主密钥（至少 16 字符），用于：
+      #   1) 签发/校验登录态 JWT Cookie
+      #   2) 用 Fernet 加密存储在 SQLite 中的 Google OAuth Token、Webhook 密钥、GitHub PAT
+      # 留空时：程序首次启动会自动生成高强度随机密钥并保存到 /data/.secret_key，重启不丢失。
+      # 建议：如果需要跨机器统一密钥，可用 python3 -c "import secrets; print(secrets.token_urlsafe(48))" 生成后固定填入。
+      COLAB_HUB_SECRET_KEY: "${COLAB_HUB_SECRET_KEY:-}"
+
+      # ---------------- 域名反代与 Cookie 策略 ----------------
+      # 公网访问源地址（完整协议 + 域名，不含末尾斜杠，例如 https://colab.example.com）
+      # 用于 CORS 与 CSRF Origin 白名单补充；若反代正确透传了 Host / X-Forwarded-Host，留空也可正常工作
+      COLAB_HUB_PUBLIC_ORIGIN: "${COLAB_HUB_PUBLIC_ORIGIN:-}"
+
+      # Cookie 的 Secure 标志策略：
+      #   - auto  （推荐）根据请求协议或反代头 X-Forwarded-Proto: https 自动决定
+      #   - true  强制仅允许 HTTPS 发送 Cookie（确定全程走 HTTPS 反代时可用）
+      #   - false 允许纯 HTTP 发送 Cookie（仅限本地/纯内网调试）
+      COLAB_HUB_COOKIE_SECURE: "${COLAB_HUB_COOKIE_SECURE:-auto}"
+
+      # Cookie 的 SameSite 策略：lax（推荐，兼顾防 CSRF 与外链跳转回面板）| strict | none
+      COLAB_HUB_COOKIE_SAMESITE: "${COLAB_HUB_COOKIE_SAMESITE:-lax}"
+
+      # Cookie 名称（同域名下部署多个实例避免冲突时可改名）
+      COLAB_HUB_COOKIE_NAME: "${COLAB_HUB_COOKIE_NAME:-colab_hub_session}"
+
+      # 登录会话 JWT 有效期（单位：分钟；默认 10080 = 7 天）
+      COLAB_HUB_JWT_EXPIRE_MINUTES: "${COLAB_HUB_JWT_EXPIRE_MINUTES:-10080}"
+
+      # ---------------- 轮询与演示模式 ----------------
+      # 有活跃 Colab 会话时的默认遥测轮询间隔（秒，默认值也可在网页「系统与用户 → 全局护栏」里实时修改）
+      COLAB_HUB_POLL_INTERVAL_ACTIVE_SEC: "${COLAB_HUB_POLL_INTERVAL_ACTIVE_SEC:-15}"
+
+      # 无活跃会话时的空闲轮询间隔（秒，降低对 Google 接口请求频率）
+      COLAB_HUB_POLL_INTERVAL_IDLE_SEC: "${COLAB_HUB_POLL_INTERVAL_IDLE_SEC:-60}"
+
+      # 演示模拟模式开关：
+      #   - false（默认，生产必选）真实连接 Google Colab 后端
+      #   - true  仅启用内存模拟数据，不绑定真实 Google 账号也不消耗算力
+      COLAB_HUB_DEMO_MODE: "${COLAB_HUB_DEMO_MODE:-false}"
+
+    # 健康检查：docker compose ps 会显示 healthy 状态，Caddy 也会等健康后再启动
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    # 容器日志大小限制与轮转，避免长时间运行撑爆 VPS 硬盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+    networks:
+      - colab-hub-net
+
+  # ============================================================================
+  # 可选服务：内置 Caddy 自动 HTTPS 反向代理（仅加 --profile caddy 时启动）
+  # ============================================================================
+  caddy:
+    image: caddy:2-alpine
+    container_name: colab-hub-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      colab-hub:
+        condition: service_healthy
+    ports:
+      # HTTP（自动 301 跳转 HTTPS + ACME 证书签发验证）
+      - "80:80"
+      # HTTPS（TCP + HTTP/3 UDP）
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      # 你的公网域名（不含 https://），例如 colab.example.com；启用 --profile caddy 时必填
+      COLAB_HUB_DOMAIN: "${COLAB_HUB_DOMAIN:?启用 --profile caddy 时请在 .env 中配置 COLAB_HUB_DOMAIN}"
+      # Docker 内部网络指向 colab-hub 容器（无需改动）
+      COLAB_HUB_UPSTREAM: "colab-hub:8000"
+    volumes:
+      # 挂载同目录下的 Caddyfile 配置文件（只读）
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # 持久化 Let's Encrypt 自动申请的 HTTPS 证书，避免重建容器重复申请触发限流
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - colab-hub-net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  colab-hub-net:
+    driver: bridge

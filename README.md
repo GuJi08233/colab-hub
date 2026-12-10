@@ -40,24 +40,27 @@ COLAB_HUB_DEMO_MODE=true uv run colab-hub --host 127.0.0.1 --port 8000
 
 ### 方式一：Docker Compose（推荐，免源码编译）
 
-```bash
-mkdir -p ~/colab-hub/data && cd ~/colab-hub
-curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/Caddyfile
-curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/.env.example
-cp .env.example .env
-# 编辑 .env，填写 COLAB_HUB_SECRET_KEY、COLAB_HUB_DOMAIN 与 COLAB_HUB_PUBLIC_ORIGIN
-```
+仓库提供 **简化版** 与 **完整版** 两套编排文件按需选择：
 
-- **全新 VPS（无宿主机 Nginx，一键自动申请 HTTPS 证书）**：
+- **简化版（零 `.env` 开箱即用，适合 VPS 已有 Nginx / 宝塔 / 1Panel）**：
   ```bash
-  docker compose --profile caddy pull && docker compose --profile caddy up -d
-  ```
-- **VPS 已有 Nginx / 宝塔 / 1Panel / NPM**：
-  ```bash
+  mkdir -p ~/colab-hub/data && cd ~/colab-hub
+  curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/docker-compose.yml
   docker compose pull && docker compose up -d
   ```
-  然后将宿主机反向代理指向 `http://127.0.0.1:8000` 并开启 WebSocket 支持（参考 [deploy/nginx.conf](deploy/nginx.conf)）。
+  然后将宿主机反代指向 `http://127.0.0.1:8000` 并开启 WebSocket（参考 [deploy/nginx.conf](deploy/nginx.conf)）。
+
+- **完整版（全参数中文注释 + 日志轮转 + 可选内置 Caddy 一键自动 HTTPS）**：
+  ```bash
+  mkdir -p ~/colab-hub/data && cd ~/colab-hub
+  curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/docker-compose.full.yml
+  curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/deploy/Caddyfile
+  curl -fsSLO https://raw.githubusercontent.com/GuJi08233/colab-hub/main/.env.example
+  cp .env.example .env
+  # 按需修改 .env 中的 COLAB_HUB_DOMAIN 等参数
+  docker compose -f docker-compose.full.yml --profile caddy pull
+  docker compose -f docker-compose.full.yml --profile caddy up -d
+  ```
 
 如需从本地源码构建镜像，可叠加 [deploy/docker-compose.build.yml](deploy/docker-compose.build.yml)：
 ```bash

@@ -4,6 +4,13 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "README.md"
+      - "deploy/docker-compose*.yml"
+      - "deploy/Caddyfile"
+      - "deploy/nginx.conf"
+      - "deploy/colab-hub.service"
+      - ".env.example"
     tags:
       - "v*.*.*"
   pull_request:
