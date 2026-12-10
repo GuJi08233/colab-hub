@@ -129,11 +129,71 @@ export interface PortForwardItem {
   local_host: string;
   local_port?: number | null;
   protocol: "http" | "tcp";
+  access_mode: "panel" | "public" | "header_token";
+  auth_header_name?: string | null;
+  auth_token_prefix?: string | null;
+  has_auth_token?: boolean;
+  auth_token?: string | null;
   status: string;
   proxy_url?: string | null;
   subdomain_url?: string | null;
   last_error?: string | null;
   created_at?: string | null;
+}
+
+export interface ListeningPortItem {
+  port: number;
+  bind_addr: string;
+  pid?: number | null;
+  process: string;
+  cmd: string;
+  suggested_label: string;
+  suggested_slug: string;
+  is_reserved: boolean;
+  already_forwarded: boolean;
+}
+
+export interface RemoteFileItem {
+  name: string;
+  path: string;
+  type: "directory" | "file";
+  is_symlink?: boolean;
+  symlink_target?: string | null;
+  size: number;
+  mode?: string | null;
+  perms?: string | null;
+  owner?: string | null;
+  group?: string | null;
+  last_modified?: string | null;
+}
+
+export interface NotebookCellItem {
+  index: number;
+  cell_type: "code" | "markdown" | string;
+  source: string;
+}
+
+export interface CodeTemplateItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: "notebook" | "python" | "shell";
+  filename: string;
+  tags: string[];
+  setup_script_ref?: string | null;
+  default_parameters: Record<string, any>;
+  source_origin: "manual" | "mcp" | "imported" | "upload" | string;
+  size: number;
+  cell_count?: number | null;
+  content?: string;
+  merged_code?: string;
+  notebook?: {
+    cell_count: number;
+    cells: NotebookCellItem[];
+    parameters: { name: string; default: string; meta: string }[];
+  };
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface JobRunItem {

@@ -75,3 +75,50 @@ def test_spa_static_serving_and_websockets_e2e(tmp_path: Path):
         r_openapi = tc.get("/api/openapi.json")
         assert r_openapi.status_code == 200
         assert "/api/v1/sessions" in r_openapi.json()["paths"]
+
+        # 7. Upgraded Web Terminal: binary stream, ping/pong heartbeat, tmux mouse toggle, logs/history, bad JSON tolerance
+        with tc.websocket_connect(
+            "/ws/terminal/m-s-demo-a100-01?cols=120&rows=32&tmux=true&session=colabhub-2&tmux_mouse=true&binary=true"
+        ) as ws:
+            banner_bytes = ws.receive_bytes()
+            banner_text = banner_bytes.decode("utf-8")
+            assert "Colab Hub Demo Web Terminal" in banner_text
+            assert "tmux:colabhub-2" in banner_text
+
+            # Heartbeat ping/pong
+            ws.send_json({"type": "ping", "ts": 123456})
+            assert ws.receive_json() == {"type": "pong", "ts": 123456}
+
+            # Malformed JSON must not break connection
+            ws.send_text("not-valid-json{")
+
+            # Live tmux mouse toggle
+            ws.send_json({"type": "tmux_mouse", "enabled": False})
+            assert ws.receive_json() == {
+                "type": "tmux_state",
+                "mouse": False,
+                "session": "colabhub-2",
+            }
+
+            # Run multi-line Chinese + tqdm log command in binary mode
+            ws.send_json({"type": "input", "data": "logs 30\r"})
+            log_out = ws.receive_bytes().decode("utf-8")
+            assert "step  30/30" in log_out
+            assert "验证集抖动" in log_out
+            assert "█" in log_out
+
+            # Arrow Up recalls previous command from history without echoing raw CSI bytes
+            ws.send_json({"type": "input", "data": "\x1b[A"})
+            recalled = ws.receive_bytes().decode("utf-8")
+            assert "logs 30" in recalled
+
+            # Clear history control message
+            ws.send_json({"type": "clear_history"})
+            cleared = ws.receive_bytes().decode("utf-8")
+            assert "\x1b[3J" in cleared
+
+            # Exit cleanly sends logout + exit event
+            ws.send_json({"type": "input", "data": "\x15exit\r"})
+            logout_bytes = ws.receive_bytes().decode("utf-8")
+            assert "logout" in logout_bytes
+            assert ws.receive_json() == {"type": "exit", "code": 0}

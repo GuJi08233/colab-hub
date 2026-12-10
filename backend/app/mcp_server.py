@@ -14,8 +14,9 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.database import get_session_factory
-from app.models import GoogleAccount, PortForward, SessionMeta
+from app.models import CodeTemplate, GoogleAccount, PortForward, SessionMeta
 from app.routers.sessions import serialize_session
+from app.routers.templates import normalize_template_content, serialize_template
 from app.security import (
     AuthPrincipal,
     record_audit,
@@ -29,6 +30,7 @@ from app.services.telemetry import build_analytics_overview, telemetry_poller
 from app.services.vm_ops import (
     kill_vm_process,
     list_vm_files,
+    list_vm_listening_ports,
     list_vm_processes,
     preview_vm_file,
     tail_vm_log,
@@ -40,8 +42,8 @@ mcp_server = MCPServer(
     name="Colab Hub",
     instructions=(
         "Manage multi-account Google Colab GPU/TPU runtimes, check CU balance & spend analytics, "
-        "execute Python/Shell code, inspect VM files/logs/processes, manage port forwards and cost guardrails, "
-        "and run GitHub/Drive notebooks or scripts on demand."
+        "execute Python/Shell code, inspect VM files/logs/processes/listening ports, manage port forwards (including public or header-token sharing) and cost guardrails, "
+        "create/manage local reusable Notebook/Python/Shell templates, and run local or GitHub/Drive templates on demand."
     ),
 )
 
@@ -304,7 +306,25 @@ async def mcp_kill_vm_process(endpoint: str, pid: int, force: bool = False) -> d
             raise ToolError(str(exc)) from exc
 
 
-@mcp_server.tool(name="manage_port_forward", description="List, create, or delete SSH port forwards on a Colab session. action in {'list', 'create', 'delete'}. Optional slug exposes https://<domain>/p/<slug>/.")
+@mcp_server.tool(name="list_vm_ports", description="Scan active listening TCP ports and running services on a Colab VM (useful before creating port forwards).")
+async def mcp_list_vm_ports(endpoint: str) -> dict[str, Any]:
+    factory = get_session_factory()
+    async with factory() as db:
+        try:
+            return await list_vm_listening_ports(db, endpoint)
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
+
+
+@mcp_server.tool(
+    name="manage_port_forward",
+    description=(
+        "List, create, update, or delete SSH port forwards on a Colab session. "
+        "action in {'list', 'create', 'update', 'delete'}. "
+        "access_mode in {'panel', 'public', 'header_token'} controls whether the exposed URL requires panel login, "
+        "is publicly shareable, or requires a custom HTTP auth header (auth_header_name + auth_token_prefix + auth_token)."
+    ),
+)
 async def mcp_manage_port_forward(
     action: str = "list",
     endpoint: str | None = None,
@@ -312,6 +332,10 @@ async def mcp_manage_port_forward(
     label: str = "",
     slug: str | None = None,
     protocol: str = "http",
+    access_mode: str | None = None,
+    auth_header_name: str | None = None,
+    auth_token_prefix: str | None = None,
+    auth_token: str | None = None,
     forward_id: str | None = None,
 ) -> Any:
     factory = get_session_factory()
@@ -328,6 +352,8 @@ async def mcp_manage_port_forward(
                     "endpoint": r.endpoint,
                     "remote_port": r.remote_port,
                     "local_port": r.local_port,
+                    "access_mode": r.access_mode or "panel",
+                    "auth_header_name": r.auth_header_name,
                     "proxy_url": f"/p/{r.slug or r.id}/" if r.protocol == "http" else None,
                 }
                 for r in rows
@@ -344,6 +370,10 @@ async def mcp_manage_port_forward(
                     label=label,
                     slug=slug,
                     protocol=protocol,
+                    access_mode=access_mode or "panel",
+                    auth_header_name=auth_header_name,
+                    auth_token_prefix=auth_token_prefix,
+                    auth_token=auth_token,
                     user_id=p.user.id if p else None,
                 )
                 await record_audit(
@@ -353,15 +383,55 @@ async def mcp_manage_port_forward(
                     actor_type="mcp",
                     target_type="port_forward",
                     target_id=pf.id,
-                    details={"endpoint": endpoint, "remote_port": remote_port, "slug": pf.slug},
+                    details={"endpoint": endpoint, "remote_port": remote_port, "slug": pf.slug, "access_mode": pf.access_mode},
                 )
+                handle = ssh_mux.get_active_forward(pf.id)
                 return {
                     "id": pf.id,
                     "slug": pf.slug,
                     "endpoint": pf.endpoint,
                     "remote_port": pf.remote_port,
                     "local_port": pf.local_port,
+                    "access_mode": pf.access_mode,
+                    "auth_header_name": pf.auth_header_name,
+                    "auth_token_prefix": pf.auth_token_prefix,
+                    "auth_token": handle.auth_token if handle else None,
                     "proxy_url": f"/p/{pf.slug or pf.id}/" if pf.protocol == "http" else None,
+                }
+            except Exception as exc:
+                raise ToolError(str(exc)) from exc
+        if action == "update":
+            if not forward_id:
+                raise ToolError("forward_id is required to update a forward")
+            try:
+                pf = await ssh_mux.update_port_forward(
+                    db,
+                    forward_id,
+                    label=label or None,
+                    access_mode=access_mode,
+                    auth_header_name=auth_header_name,
+                    auth_token_prefix=auth_token_prefix,
+                    auth_token=auth_token,
+                )
+                if pf is None:
+                    raise ToolError("Forward not found")
+                await record_audit(
+                    db,
+                    action="forward.update",
+                    principal=p,
+                    actor_type="mcp",
+                    target_type="port_forward",
+                    target_id=pf.id,
+                    details={"access_mode": pf.access_mode, "auth_header_name": pf.auth_header_name},
+                )
+                handle = ssh_mux.get_active_forward(pf.id)
+                return {
+                    "id": pf.id,
+                    "slug": pf.slug,
+                    "access_mode": pf.access_mode,
+                    "auth_header_name": pf.auth_header_name,
+                    "auth_token_prefix": pf.auth_token_prefix,
+                    "auth_token": handle.auth_token if handle else None,
                 }
             except Exception as exc:
                 raise ToolError(str(exc)) from exc
@@ -445,6 +515,232 @@ async def mcp_run_remote_source(
             return {"job_id": job.id, "endpoint": job.endpoint, "status": job.status}
         except Exception as exc:
             raise ToolError(str(exc)) from exc
+
+
+@mcp_server.tool(
+    name="list_templates",
+    description="List locally stored reusable Notebook (.ipynb), Python (.py), and Shell (.sh) templates.",
+)
+async def mcp_list_templates(
+    kind: str | None = None,
+    tag: str | None = None,
+    query: str | None = None,
+) -> list[dict[str, Any]]:
+    factory = get_session_factory()
+    async with factory() as db:
+        stmt = select(CodeTemplate).order_by(desc(CodeTemplate.updated_at))
+        if kind:
+            stmt = stmt.where(CodeTemplate.kind == kind)
+        rows = list((await db.execute(stmt)).scalars().all())
+        if tag:
+            low = tag.strip().lower()
+            rows = [r for r in rows if any(str(t).lower() == low for t in (r.tags or []))]
+        if query:
+            needle = query.strip().lower()
+            rows = [
+                r
+                for r in rows
+                if needle in r.name.lower()
+                or needle in (r.description or "").lower()
+                or needle in (r.filename or "").lower()
+            ]
+        return [serialize_template(r, include_content=False) for r in rows]
+
+
+@mcp_server.tool(
+    name="get_template",
+    description="Get full content and parsed notebook cells of a saved local template by ID.",
+)
+async def mcp_get_template(template_id: str) -> dict[str, Any]:
+    factory = get_session_factory()
+    async with factory() as db:
+        tpl = await db.get(CodeTemplate, template_id)
+        if tpl is None:
+            raise ToolError(f"Template '{template_id}' not found")
+        return serialize_template(tpl, include_content=True)
+
+
+@mcp_server.tool(
+    name="create_template",
+    description=(
+        "Create and store a reusable local template (notebook, python, or shell) so users can one-click fill "
+        "or run it later. For notebooks, pass cells_json as a JSON array of {cell_type: 'code'|'markdown', source: '...'} "
+        "or raw .ipynb JSON in content."
+    ),
+)
+async def mcp_create_template(
+    name: str,
+    kind: str = "python",
+    content: str = "",
+    cells_json: str | None = None,
+    description: str = "",
+    filename: str = "",
+    tags: list[str] | None = None,
+    setup_script_ref: str | None = None,
+    default_parameters_json: str = "{}",
+) -> dict[str, Any]:
+    p = _require_write_scope()
+    if kind not in ("notebook", "python", "shell"):
+        raise ToolError("kind must be one of 'notebook', 'python', 'shell'")
+    cells = None
+    if cells_json:
+        try:
+            cells = json.loads(cells_json)
+            if not isinstance(cells, list):
+                raise ValueError("cells_json must be a JSON array")
+        except Exception as exc:
+            raise ToolError(f"Invalid cells_json: {exc}") from exc
+    try:
+        default_params = json.loads(default_parameters_json) if default_parameters_json else {}
+    except Exception as exc:
+        raise ToolError(f"Invalid default_parameters_json: {exc}") from exc
+
+    norm_content = normalize_template_content(kind=kind, content=content, cells=cells)
+    ext = ".ipynb" if kind == "notebook" else (".sh" if kind == "shell" else ".py")
+    fname = filename.strip() or ("".join(c if c.isalnum() or c in "-_." else "_" for c in name.strip()).strip("._") or "template") + ext
+    if not fname.lower().endswith(ext):
+        fname += ext
+
+    factory = get_session_factory()
+    async with factory() as db:
+        tpl = CodeTemplate(
+            name=name.strip()[:128],
+            description=description.strip(),
+            kind=kind,
+            filename=fname[:255],
+            content=norm_content,
+            tags=sorted({t.strip() for t in (tags or []) if t.strip()}),
+            setup_script_ref=setup_script_ref.strip() if setup_script_ref else None,
+            default_parameters=default_params if isinstance(default_params, dict) else {},
+            source_origin="mcp",
+            created_by_user_id=p.user.id if p else None,
+        )
+        db.add(tpl)
+        await db.commit()
+        await db.refresh(tpl)
+        await record_audit(
+            db,
+            action="template.create",
+            principal=p,
+            actor_type="mcp",
+            target_type="template",
+            target_id=tpl.id,
+            details={"name": tpl.name, "kind": tpl.kind, "filename": tpl.filename},
+        )
+        return serialize_template(tpl, include_content=True)
+
+
+@mcp_server.tool(
+    name="update_template",
+    description="Update an existing local template's metadata, code content, or notebook cells.",
+)
+async def mcp_update_template(
+    template_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    kind: str | None = None,
+    filename: str | None = None,
+    content: str | None = None,
+    cells_json: str | None = None,
+    tags: list[str] | None = None,
+    setup_script_ref: str | None = None,
+    default_parameters_json: str | None = None,
+) -> dict[str, Any]:
+    p = _require_write_scope()
+    factory = get_session_factory()
+    async with factory() as db:
+        tpl = await db.get(CodeTemplate, template_id)
+        if tpl is None:
+            raise ToolError(f"Template '{template_id}' not found")
+        if name is not None:
+            tpl.name = name.strip()[:128]
+        if description is not None:
+            tpl.description = description.strip()
+        if kind is not None:
+            if kind not in ("notebook", "python", "shell"):
+                raise ToolError("kind must be one of 'notebook', 'python', 'shell'")
+            tpl.kind = kind
+        if filename is not None and filename.strip():
+            tpl.filename = filename.strip()[:255]
+        if cells_json is not None or content is not None:
+            cells = None
+            if cells_json is not None:
+                try:
+                    cells = json.loads(cells_json)
+                except Exception as exc:
+                    raise ToolError(f"Invalid cells_json: {exc}") from exc
+            tpl.content = normalize_template_content(
+                kind=tpl.kind,
+                content=content if content is not None else tpl.content,
+                cells=cells,
+            )
+        if tags is not None:
+            tpl.tags = sorted({t.strip() for t in tags if t.strip()})
+        if setup_script_ref is not None:
+            tpl.setup_script_ref = setup_script_ref.strip() or None
+        if default_parameters_json is not None:
+            try:
+                tpl.default_parameters = json.loads(default_parameters_json) or {}
+            except Exception as exc:
+                raise ToolError(f"Invalid default_parameters_json: {exc}") from exc
+        await db.commit()
+        await db.refresh(tpl)
+        await record_audit(
+            db,
+            action="template.update",
+            principal=p,
+            actor_type="mcp",
+            target_type="template",
+            target_id=tpl.id,
+            details={"name": tpl.name, "kind": tpl.kind},
+        )
+        return serialize_template(tpl, include_content=True)
+
+
+@mcp_server.tool(name="delete_template", description="Delete a saved local template by ID.")
+async def mcp_delete_template(template_id: str) -> dict[str, Any]:
+    p = _require_write_scope()
+    factory = get_session_factory()
+    async with factory() as db:
+        tpl = await db.get(CodeTemplate, template_id)
+        if tpl is None:
+            raise ToolError(f"Template '{template_id}' not found")
+        name = tpl.name
+        await db.delete(tpl)
+        await db.commit()
+        await record_audit(
+            db,
+            action="template.delete",
+            principal=p,
+            actor_type="mcp",
+            target_type="template",
+            target_id=template_id,
+            details={"name": name},
+        )
+        return {"ok": True, "id": template_id}
+
+
+@mcp_server.tool(
+    name="run_template",
+    description="One-click run a saved local template onto an existing or newly provisioned Colab session.",
+)
+async def mcp_run_template(
+    template_id: str,
+    target_endpoint: str | None = None,
+    google_account_id: str | None = None,
+    accelerator: str = "T4",
+    setup_script_ref: str | None = None,
+    parameters_json: str = "{}",
+) -> dict[str, Any]:
+    return await mcp_run_remote_source(
+        source_type="local_template",
+        source_ref=template_id,
+        target_endpoint=target_endpoint,
+        google_account_id=google_account_id,
+        accelerator=accelerator,
+        setup_script_ref=setup_script_ref,
+        parameters_json=parameters_json,
+    )
 
 
 class MCPAuthMiddleware:

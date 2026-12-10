@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -60,12 +60,34 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
     return _session_factory
 
 
+def _migrate_existing_columns(sync_conn) -> None:
+    """Idempotently add new columns to existing SQLite tables on upgrade."""
+    if sync_conn.dialect.name != "sqlite":
+        return
+    migrations: dict[str, list[tuple[str, str]]] = {
+        "port_forwards": [
+            ("access_mode", "VARCHAR(24) NOT NULL DEFAULT 'panel'"),
+            ("auth_header_name", "VARCHAR(64)"),
+            ("auth_token_prefix", "VARCHAR(32)"),
+            ("encrypted_auth_token", "TEXT"),
+        ],
+    }
+    for table, cols in migrations.items():
+        existing = {row[1] for row in sync_conn.execute(text(f"PRAGMA table_info({table})")).fetchall()}
+        if not existing:
+            continue
+        for col_name, col_def in cols:
+            if col_name not in existing:
+                sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"))
+
+
 async def create_all_tables() -> None:
     from app import models  # noqa: F401
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_migrate_existing_columns)
 
 
 async def dispose_engine() -> None:

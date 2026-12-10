@@ -27,3 +27,29 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.5);
 }
+
+/* Web Terminal (xterm.js) viewport & scrollbar refinements */
+.colab-terminal-host .xterm {
+  height: 100%;
+  width: 100%;
+}
+.colab-terminal-host .xterm .xterm-viewport {
+  background-color: #0b1120 !important;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+.colab-terminal-host .xterm .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.colab-terminal-host .xterm .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.colab-terminal-host .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 9999px;
+}
+.colab-terminal-host .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.72);
+}

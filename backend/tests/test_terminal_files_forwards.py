@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import asyncssh
 import pytest
 
 from app.services.demo_backend import demo_store
 from app.services.log_parser import parse_log_analysis
 from app.services.runtime_exec import DriveMountState, RuntimeExecutor
+from app.services.ssh_mux import (
+    ManagedSSHConnection,
+    SSHMuxManager,
+    build_pty_command,
+    sanitize_tmux_session,
+)
 from app.services.telemetry import telemetry_poller
 
 
@@ -197,3 +206,90 @@ def test_drivemount_confirm_and_cancel_state_transitions():
     assert res_confirm["consent_url"] is None
     assert st_waiting.cancelled is False
     assert st_waiting.confirm_event.is_set()
+
+
+def test_build_pty_command_tmux_options_and_sanitization():
+    assert sanitize_tmux_session("  ") == "colabhub"
+    assert sanitize_tmux_session("tab; rm -rf /") == "tab-rm-rf"
+    assert len(sanitize_tmux_session("a" * 80)) == 32
+
+    cmd_on = build_pty_command(
+        cols=10,
+        rows=5,
+        use_tmux=True,
+        tmux_session="colabhub-2",
+        tmux_mouse=True,
+    )
+    assert "history-limit 20000" in cmd_on
+    assert "mouse on" in cmd_on
+    assert "set-clipboard on" in cmd_on
+    assert "terminal-features ',xterm*:clipboard'" in cmd_on
+    assert "window-size latest" in cmd_on
+    assert "-x 20 -y 8" in cmd_on
+    assert "attach-session -t colabhub-2" in cmd_on
+
+    cmd_off = build_pty_command(
+        cols=120,
+        rows=36,
+        use_tmux=True,
+        tmux_session="colabhub",
+        tmux_mouse=False,
+    )
+    assert "mouse off" in cmd_off
+
+    cmd_direct = build_pty_command(use_tmux=False)
+    assert "tmux" not in cmd_direct
+    assert "exec ${SHELL:-/bin/bash} -l" in cmd_direct
+
+
+@pytest.mark.asyncio
+async def test_ssh_mux_recycles_connection_on_channel_open_error():
+    class _FakeConn:
+        def __init__(self, fail_open: bool = False):
+            self.fail_open = fail_open
+            self.closed = False
+            self.created_cmds: list[str] = []
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def create_process(self, cmd: str, **_kwargs):
+            self.created_cmds.append(cmd)
+            if self.fail_open:
+                raise asyncssh.ChannelOpenError(1, "open failed")
+            return {"ok": True, "cmd": cmd}
+
+    mgr = SSHMuxManager()
+    bad_conn = _FakeConn(fail_open=True)
+    good_conn = _FakeConn(fail_open=False)
+    recycled_endpoints: list[str] = []
+
+    async def _fake_get_conn(_db, _endpoint: str):
+        return bad_conn
+
+    async def _fake_recycle(_db, endpoint: str):
+        recycled_endpoints.append(endpoint)
+        return good_conn
+
+    mgr.get_connection = _fake_get_conn  # type: ignore[method-assign]
+    mgr.recycle_connection = _fake_recycle  # type: ignore[method-assign]
+
+    proc = await mgr.open_pty(None, "m-s-test-01", cols=100, rows=30, use_tmux=True)  # type: ignore[arg-type]
+    assert proc["ok"] is True
+    assert recycled_endpoints == ["m-s-test-01"]
+    assert len(bad_conn.created_cmds) == 1
+    assert len(good_conn.created_cmds) == 1
+
+    # ManagedSSHConnection.is_alive detects finished bridge task immediately
+    done_task = asyncio.create_task(asyncio.sleep(0))
+    await done_task
+    managed = ManagedSSHConnection(
+        endpoint="m-s-test-01",
+        conn=good_conn,  # type: ignore[arg-type]
+        bridge_server=None,  # type: ignore[arg-type]
+        bridge_tasks=[done_task],
+    )
+    assert managed.is_alive() is False

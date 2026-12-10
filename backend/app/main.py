@@ -21,6 +21,7 @@ from app.routers import forwards as forwards_router
 from app.routers import sessions as sessions_router
 from app.routers import settings as settings_router
 from app.routers import sources_jobs as sources_router
+from app.routers import templates as templates_router
 from app.routers import terminal as terminal_router
 from app.routers import users as users_router
 from app.routers import webhooks as webhooks_router
@@ -76,6 +77,7 @@ def create_app() -> FastAPI:
     app.include_router(vmops_router.router)
     app.include_router(forwards_router.router)
     app.include_router(sources_router.router)
+    app.include_router(templates_router.router)
     app.include_router(webhooks_router.router)
     app.include_router(analytics_router.router)
     app.include_router(audit_router.router)

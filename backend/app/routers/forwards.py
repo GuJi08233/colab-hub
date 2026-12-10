@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import re
-from typing import Literal
-from urllib.parse import quote, urlsplit
+from typing import Any, Literal
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 import websockets
@@ -30,6 +31,7 @@ from app.database import get_db, get_session_factory
 from app.models import PortForward
 from app.security import (
     AuthPrincipal,
+    decrypt_secret,
     get_current_principal,
     is_https_request,
     record_audit,
@@ -38,12 +40,17 @@ from app.security import (
 )
 from app.services.proxy_rewrite import (
     MAX_REWRITE_BYTES,
+    build_external_host_set,
     filter_upstream_cookie_header,
+    is_manifest_request,
     is_rewritable_media_type,
     media_type_base,
+    rewrite_access_control_allow_origin,
     rewrite_location_header,
     rewrite_response_body,
     rewrite_set_cookie_header,
+    rewrite_upstream_origin,
+    rewrite_upstream_referer,
 )
 from app.services.ssh_mux import ActiveForwardHandle, ssh_mux
 
@@ -89,6 +96,19 @@ class CreateForwardRequest(BaseModel):
     local_host: str = Field(default="127.0.0.1", max_length=64)
     local_port: int = Field(default=0, ge=0, le=65535)
     protocol: Literal["http", "tcp"] = "http"
+    access_mode: Literal["panel", "public", "header_token"] = "panel"
+    auth_header_name: str | None = Field(default=None, max_length=64)
+    auth_token_prefix: str | None = Field(default=None, max_length=32)
+    auth_token: str | None = Field(default=None, max_length=256)
+
+
+class UpdateForwardRequest(BaseModel):
+    label: str | None = Field(default=None, max_length=128)
+    access_mode: Literal["panel", "public", "header_token"] | None = None
+    auth_header_name: str | None = Field(default=None, max_length=64)
+    auth_token_prefix: str | None = Field(default=None, max_length=32)
+    auth_token: str | None = Field(default=None, max_length=256)
+    regenerate_token: bool = False
 
 
 def _extract_port_suffix(raw_host: str, scheme: str) -> str:
@@ -131,6 +151,12 @@ def _serialize_forward(pf: PortForward, request: Request | None = None) -> dict:
     active = ssh_mux.get_active_forward(pf.id) is not None
     route_key = pf.slug or pf.id
     is_http_active = pf.protocol == "http" and active
+    raw_token: str | None = None
+    if pf.encrypted_auth_token:
+        try:
+            raw_token = decrypt_secret(pf.encrypted_auth_token)
+        except Exception:
+            raw_token = None
     return {
         "id": pf.id,
         "slug": pf.slug,
@@ -140,6 +166,11 @@ def _serialize_forward(pf: PortForward, request: Request | None = None) -> dict:
         "local_host": pf.local_host,
         "local_port": pf.local_port,
         "protocol": pf.protocol,
+        "access_mode": pf.access_mode or "panel",
+        "auth_header_name": pf.auth_header_name,
+        "auth_token_prefix": pf.auth_token_prefix,
+        "has_auth_token": bool(raw_token),
+        "auth_token": raw_token,
         "status": "active" if active else "stopped",
         "proxy_url": f"/p/{route_key}/" if is_http_active else None,
         "subdomain_url": _build_subdomain_url(route_key, request) if is_http_active else None,
@@ -180,6 +211,10 @@ async def create_forward(
             local_host=payload.local_host,
             local_port=payload.local_port,
             protocol=payload.protocol,
+            access_mode=payload.access_mode,
+            auth_header_name=payload.auth_header_name,
+            auth_token_prefix=payload.auth_token_prefix,
+            auth_token=payload.auth_token,
             user_id=principal.user.id,
         )
     except ValueError as exc:
@@ -200,7 +235,43 @@ async def create_forward(
             "local_port": pf.local_port,
             "slug": pf.slug,
             "protocol": pf.protocol,
+            "access_mode": pf.access_mode,
         },
+    )
+    return _serialize_forward(pf, request)
+
+
+@router.patch("/api/v1/forwards/{forward_id}")
+async def update_forward(
+    forward_id: str,
+    payload: UpdateForwardRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        pf = await ssh_mux.update_port_forward(
+            db,
+            forward_id,
+            label=payload.label,
+            access_mode=payload.access_mode,
+            auth_header_name=payload.auth_header_name,
+            auth_token_prefix=payload.auth_token_prefix,
+            auth_token=payload.auth_token,
+            regenerate_token=payload.regenerate_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if pf is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Port forward not found")
+    await record_audit(
+        db,
+        action="forward.update",
+        principal=principal,
+        target_type="port_forward",
+        target_id=pf.id,
+        request=request,
+        details={"access_mode": pf.access_mode, "auth_header_name": pf.auth_header_name},
     )
     return _serialize_forward(pf, request)
 
@@ -261,6 +332,79 @@ async def _authenticate_proxy_http(
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
 
 
+def _strip_query_param(query: str, key_to_drop: str) -> str:
+    if not query:
+        return ""
+    kept = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k != key_to_drop]
+    return urlencode(kept)
+
+
+def _matches_forward_header_token(
+    handle: ActiveForwardHandle,
+    headers: Any,
+    query_token: str | None = None,
+) -> tuple[bool, set[str]]:
+    """Check whether incoming request satisfies a header_token forward policy."""
+    if handle.access_mode != "header_token" or not handle.auth_token or not handle.auth_header_name:
+        return False, set()
+    header_name = handle.auth_header_name
+    raw_val = (headers.get(header_name) or "").strip()
+    expected = f"{handle.auth_token_prefix or ''}{handle.auth_token}"
+    if raw_val and hmac.compare_digest(raw_val, expected):
+        return True, {header_name.lower()}
+    if query_token and hmac.compare_digest(query_token.strip(), handle.auth_token):
+        return True, set()
+    return False, set()
+
+
+async def _authorize_forward_http(
+    request: Request,
+    db: AsyncSession,
+    handle: ActiveForwardHandle | None,
+    *,
+    is_subdomain: bool = False,
+) -> tuple[bool, set[str]] | Response:
+    """Authorize HTTP proxy request according to the forward's access_mode.
+
+    Returns (strip_authorization, extra_strip_headers) or a redirect Response.
+    """
+    if handle is None:
+        auth_res = await _authenticate_proxy_http(request, db, is_subdomain=is_subdomain)
+        if isinstance(auth_res, Response):
+            return auth_res
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active port forward not found")
+
+    if handle.access_mode == "public":
+        return False, set()
+
+    if handle.access_mode == "header_token":
+        matched, strip_hdrs = _matches_forward_header_token(
+            handle,
+            request.headers,
+            query_token=request.query_params.get("_ch_token"),
+        )
+        if matched:
+            return False, strip_hdrs
+        # Logged-in Colab Hub panel users / API keys also retain access so owners can open directly
+        principal, strip_auth = await resolve_proxy_principal(
+            db,
+            authorization=request.headers.get("authorization"),
+            cookie_token=request.cookies.get(settings.cookie_name),
+        )
+        if principal is not None:
+            return strip_auth, set()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Missing or invalid authentication header '{handle.auth_header_name}'",
+        )
+
+    auth_res = await _authenticate_proxy_http(request, db, is_subdomain=is_subdomain)
+    if isinstance(auth_res, Response):
+        return auth_res
+    _principal, strip_auth = auth_res
+    return strip_auth, set()
+
+
 async def _proxy_http_to_handle(
     request: Request,
     handle: ActiveForwardHandle,
@@ -268,34 +412,68 @@ async def _proxy_http_to_handle(
     subpath: str,
     *,
     strip_authorization: bool = False,
+    extra_strip_headers: set[str] | None = None,
 ) -> Response:
     is_subpath = prefix_path.strip("/") != ""
     target_url = f"http://127.0.0.1:{handle.local_port}/{subpath}"
-    if request.url.query:
-        target_url += f"?{request.url.query}"
+    clean_query = _strip_query_param(request.url.query, "_ch_token") if handle.access_mode == "header_token" else request.url.query
+    if clean_query:
+        target_url += f"?{clean_query}"
 
+    req_scheme = "https" if is_https_request(request) else "http"
+    external_hosts = build_external_host_set(
+        request.headers.get("host"),
+        request.headers.get("x-forwarded-host"),
+        scheme=req_scheme,
+    )
+    upstream_origin = f"http://127.0.0.1:{handle.local_port}"
+    rewritten_origin, matched_client_origin = rewrite_upstream_origin(
+        request.headers.get("origin"),
+        external_hosts,
+        handle.local_port,
+    )
+    rewritten_referer = rewrite_upstream_referer(
+        request.headers.get("referer"),
+        external_hosts,
+        prefix_path,
+        handle.local_port,
+    )
+    is_safe_navigate = (
+        request.method in ("GET", "HEAD")
+        and (request.headers.get("sec-fetch-mode") or "").lower() == "navigate"
+    )
+
+    drop_extra = extra_strip_headers or set()
     fwd_headers: dict[str, str] = {}
     for k, v in request.headers.items():
         lk = k.lower()
-        if lk in _HOP_BY_HOP or lk == "cookie":
+        if lk in _HOP_BY_HOP or lk in ("cookie", "origin", "referer") or lk in drop_extra:
             continue
         if strip_authorization and lk == "authorization":
             continue
         if is_subpath and lk == "accept-encoding":
             continue
+        if lk == "sec-fetch-site" and (matched_client_origin is not None or is_safe_navigate):
+            fwd_headers[k] = "same-origin"
+            continue
         fwd_headers[k] = v
+
+    if rewritten_origin:
+        fwd_headers["Origin"] = rewritten_origin
+    if rewritten_referer:
+        fwd_headers["Referer"] = rewritten_referer
 
     upstream_cookie = filter_upstream_cookie_header(request.headers.get("cookie"), settings.cookie_name)
     if upstream_cookie:
         fwd_headers["Cookie"] = upstream_cookie
 
     if is_subpath:
-        # Request encodings httpx can always decode cleanly if rewriting HTML/CSS/JS
+        # Request encodings httpx can always decode cleanly if rewriting HTML/CSS/JS/Manifest
         fwd_headers["Accept-Encoding"] = "gzip, deflate"
         fwd_headers["X-Forwarded-Prefix"] = prefix_path.rstrip("/")
         fwd_headers["X-Script-Name"] = prefix_path.rstrip("/")
 
-    fwd_headers["X-Forwarded-Proto"] = "https" if is_https_request(request) else "http"
+    fwd_headers["X-Forwarded-Proto"] = req_scheme
     req_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
     if req_host:
         fwd_headers["X-Forwarded-Host"] = req_host
@@ -323,7 +501,7 @@ async def _proxy_http_to_handle(
         and request.method != "HEAD"
         and upstream.status_code not in (204, 304)
         and size_within_limit
-        and is_rewritable_media_type(ct)
+        and (is_rewritable_media_type(ct) or is_manifest_request(ct, subpath))
     )
 
     resp_header_pairs: list[tuple[str, str]] = []
@@ -339,6 +517,8 @@ async def _proxy_http_to_handle(
             v = rewrite_location_header(v, prefix_path, handle.local_port)
         elif lk == "set-cookie" and is_subpath:
             v = rewrite_set_cookie_header(v, prefix_path)
+        elif lk == "access-control-allow-origin":
+            v = rewrite_access_control_allow_origin(v, upstream_origin, matched_client_origin)
         resp_header_pairs.append((k, v))
 
     if should_rewrite:
@@ -355,7 +535,7 @@ async def _proxy_http_to_handle(
 
             if not exceeded:
                 raw_body = b"".join(chunks)
-                rewritten = rewrite_response_body(raw_body, ct, prefix_path)
+                rewritten = rewrite_response_body(raw_body, ct, prefix_path, subpath=subpath)
                 await upstream.aclose()
                 await client.aclose()
                 resp = Response(content=rewritten, status_code=upstream.status_code, media_type=ct)
@@ -405,23 +585,53 @@ async def _proxy_http_to_handle(
 
 
 async def _proxy_ws_to_handle(ws: WebSocket, key: str, subpath: str) -> None:
-    factory = get_session_factory()
-    async with factory() as db:
-        principal, strip_auth = await resolve_proxy_principal(
-            db,
-            authorization=ws.headers.get("authorization"),
-            cookie_token=ws.cookies.get(settings.cookie_name),
-        )
-    if principal is None:
-        await ws.close(code=4401)
-        return
-
     handle = ssh_mux.get_active_forward(key)
+    strip_auth = False
+    drop_hdrs: set[str] = set()
+
     if handle is None:
-        await ws.close(code=4404)
+        factory = get_session_factory()
+        async with factory() as db:
+            principal, _ = await resolve_proxy_principal(
+                db,
+                authorization=ws.headers.get("authorization"),
+                cookie_token=ws.cookies.get(settings.cookie_name),
+            )
+        await ws.close(code=4401 if principal is None else 4404)
         return
 
-    query = ws.url.query
+    if handle.access_mode == "public":
+        pass
+    elif handle.access_mode == "header_token":
+        matched, drop_hdrs = _matches_forward_header_token(
+            handle,
+            ws.headers,
+            query_token=ws.query_params.get("_ch_token"),
+        )
+        if not matched:
+            factory = get_session_factory()
+            async with factory() as db:
+                principal, strip_auth = await resolve_proxy_principal(
+                    db,
+                    authorization=ws.headers.get("authorization"),
+                    cookie_token=ws.cookies.get(settings.cookie_name),
+                )
+            if principal is None:
+                await ws.close(code=4401)
+                return
+    else:
+        factory = get_session_factory()
+        async with factory() as db:
+            principal, strip_auth = await resolve_proxy_principal(
+                db,
+                authorization=ws.headers.get("authorization"),
+                cookie_token=ws.cookies.get(settings.cookie_name),
+            )
+        if principal is None:
+            await ws.close(code=4401)
+            return
+
+    query = _strip_query_param(ws.url.query, "_ch_token") if handle.access_mode == "header_token" else ws.url.query
     upstream_url = f"ws://127.0.0.1:{handle.local_port}/{subpath}" + (f"?{query}" if query else "")
     subprotocols = [
         p.strip()
@@ -432,12 +642,31 @@ async def _proxy_ws_to_handle(ws: WebSocket, key: str, subpath: str) -> None:
     upstream_cookie = filter_upstream_cookie_header(ws.headers.get("cookie"), settings.cookie_name)
     if upstream_cookie:
         extra_headers["Cookie"] = upstream_cookie
-    if not strip_auth and ws.headers.get("authorization"):
+    if not strip_auth and "authorization" not in drop_hdrs and ws.headers.get("authorization"):
         extra_headers["Authorization"] = ws.headers["authorization"]
+
+    ws_proto = (ws.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if ws_proto not in ("http", "https"):
+        ws_proto = "https" if ws.url.scheme == "wss" else "http"
+    ws_external_hosts = build_external_host_set(
+        ws.headers.get("host"),
+        ws.headers.get("x-forwarded-host"),
+        scheme=ws_proto,
+    )
+    ws_origin, _ = rewrite_upstream_origin(
+        ws.headers.get("origin"),
+        ws_external_hosts,
+        handle.local_port,
+    )
+    req_host = ws.headers.get("x-forwarded-host") or ws.headers.get("host")
+    extra_headers["X-Forwarded-Proto"] = ws_proto
+    if req_host:
+        extra_headers["X-Forwarded-Host"] = req_host
 
     try:
         async with websockets.connect(
             upstream_url,
+            origin=ws_origin,  # type: ignore[arg-type]
             subprotocols=subprotocols or None,  # type: ignore[arg-type]
             additional_headers=extra_headers or None,
             max_size=None,
@@ -503,25 +732,27 @@ def _extract_subdomain_key(scope: Scope, base_domain: str) -> str | None:
 
 
 async def _handle_subdomain_http(request: Request, sub_key: str) -> Response:
+    handle = ssh_mux.get_active_forward(sub_key)
     factory = get_session_factory()
     async with factory() as db:
         try:
-            auth_res = await _authenticate_proxy_http(request, db, is_subdomain=True)
+            auth_res = await _authorize_forward_http(request, db, handle, is_subdomain=True)
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     if isinstance(auth_res, Response):
         return auth_res
-    _principal, strip_auth = auth_res
-
-    handle = ssh_mux.get_active_forward(sub_key)
-    if handle is None:
-        return JSONResponse(
-            status_code=status.HTTP_404_NOT_FOUND,
-            content={"detail": f"Active port forward '{sub_key}' not found"},
-        )
+    assert handle is not None
+    strip_auth, extra_strip = auth_res
     subpath = request.url.path.lstrip("/")
     try:
-        return await _proxy_http_to_handle(request, handle, "/", subpath, strip_authorization=strip_auth)
+        return await _proxy_http_to_handle(
+            request,
+            handle,
+            "/",
+            subpath,
+            strip_authorization=strip_auth,
+            extra_strip_headers=extra_strip,
+        )
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
@@ -567,12 +798,10 @@ async def proxy_short_root_redirect(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    auth_res = await _authenticate_proxy_http(request, db)
+    handle = ssh_mux.get_active_forward(key)
+    auth_res = await _authorize_forward_http(request, db, handle)
     if isinstance(auth_res, Response):
         return auth_res
-    handle = ssh_mux.get_active_forward(key)
-    if handle is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active port forward not found")
     q = f"?{request.url.query}" if request.url.query else ""
     return RedirectResponse(url=f"/p/{key}/{q}", status_code=307)
 
@@ -588,14 +817,20 @@ async def proxy_short_http(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    auth_res = await _authenticate_proxy_http(request, db)
+    handle = ssh_mux.get_active_forward(key)
+    auth_res = await _authorize_forward_http(request, db, handle)
     if isinstance(auth_res, Response):
         return auth_res
-    _principal, strip_auth = auth_res
-    handle = ssh_mux.get_active_forward(key)
-    if handle is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active port forward not found")
-    return await _proxy_http_to_handle(request, handle, f"/p/{key}/", subpath, strip_authorization=strip_auth)
+    assert handle is not None
+    strip_auth, extra_strip = auth_res
+    return await _proxy_http_to_handle(
+        request,
+        handle,
+        f"/p/{key}/",
+        subpath,
+        strip_authorization=strip_auth,
+        extra_strip_headers=extra_strip,
+    )
 
 
 @router.websocket("/p/{key}/{subpath:path}")
@@ -617,19 +852,19 @@ async def proxy_forwarded_http(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    auth_res = await _authenticate_proxy_http(request, db)
+    handle = ssh_mux.get_active_forward(forward_id)
+    auth_res = await _authorize_forward_http(request, db, handle)
     if isinstance(auth_res, Response):
         return auth_res
-    _principal, strip_auth = auth_res
-    handle = ssh_mux.get_active_forward(forward_id)
-    if handle is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active port forward not found")
+    assert handle is not None
+    strip_auth, extra_strip = auth_res
     return await _proxy_http_to_handle(
         request,
         handle,
         f"/api/v1/forwards/{forward_id}/proxy/",
         subpath,
         strip_authorization=strip_auth,
+        extra_strip_headers=extra_strip,
     )
 
 

@@ -11,12 +11,17 @@ import pytest
 from app.config import settings
 from app.services.demo_backend import demo_store
 from app.services.proxy_rewrite import (
+    build_external_host_set,
     filter_upstream_cookie_header,
+    rewrite_access_control_allow_origin,
     rewrite_css,
     rewrite_html,
     rewrite_js,
     rewrite_location_header,
+    rewrite_manifest_json,
     rewrite_set_cookie_header,
+    rewrite_upstream_origin,
+    rewrite_upstream_referer,
 )
 from app.services.ssh_mux import ActiveForwardHandle, ssh_mux
 from app.services.telemetry import telemetry_poller
@@ -348,6 +353,199 @@ async def test_subdomain_proxy_and_shared_cookie_domain(client, monkeypatch):
         r_panel = await client.get("/api/health", headers={"Host": "hub.example.com"})
         assert r_panel.status_code == 200
         assert r_panel.json()["status"] == "ok"
+    finally:
+        ssh_mux._forwards.pop(handle.forward_id, None)
+        srv.close()
+        await srv.wait_closed()
+
+
+async def _start_mock_comfyui_server():
+    """Start a local HTTP server mimicking ComfyUI's strict origin_only_middleware + manifest/JS."""
+    from urllib.parse import urlsplit
+
+    async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req_line = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode("latin-1").strip()
+            parts = req_line.split(" ")
+            path = parts[1] if len(parts) >= 2 else "/"
+            headers: dict[str, str] = {}
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = line.decode("latin-1").partition(":")
+                headers[k.strip().lower()] = v.strip()
+
+            host = headers.get("host", "")
+            origin = headers.get("origin")
+            sec_fetch_site = headers.get("sec-fetch-site")
+
+            # Mimic ComfyUI server.py create_origin_only_middleware
+            if origin and urlsplit(origin).netloc != host:
+                body = b"403: Origin mismatch"
+                resp = (
+                    "HTTP/1.1 403 Forbidden\r\n"
+                    "Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+            elif sec_fetch_site == "cross-site":
+                body = b"403: Cross-site blocked"
+                resp = (
+                    "HTTP/1.1 403 Forbidden\r\n"
+                    "Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+            elif path == "/assets/index-DSOLaEDu.js":
+                js = (
+                    'import { app } from "/scripts/app.js";'
+                    'const ext = import("/extensions/core/node.js");'
+                    f'export const seenReferer = {json.dumps(headers.get("referer"))};'
+                ).encode("utf-8")
+                acao = f"Access-Control-Allow-Origin: {origin}\r\n" if origin else ""
+                resp = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/javascript; charset=utf-8\r\n"
+                    f"{acao}"
+                    f"Content-Length: {len(js)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + js
+            elif path == "/assets/manifest-PBprzInP.json":
+                manifest = json.dumps(
+                    {
+                        "name": "ComfyUI",
+                        "start_url": "/",
+                        "icons": [{"src": "/assets/comfy-icon-192.png", "sizes": "192x192"}],
+                    }
+                ).encode("utf-8")
+                resp = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(manifest)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + manifest
+            elif path == "/":
+                html = b'<!doctype html><html><head><script type="module" crossorigin src="/assets/index-DSOLaEDu.js"></script></head><body>Comfy</body></html>'
+                resp = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html; charset=utf-8\r\n"
+                    f"Content-Length: {len(html)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + html
+            else:
+                body = b"not found"
+                resp = (
+                    "HTTP/1.1 404 Not Found\r\n"
+                    "Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+
+            writer.write(resp)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    srv = await asyncio.start_server(_handler, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    return srv, port
+
+
+@pytest.mark.asyncio
+async def test_comfyui_strict_origin_middleware_and_manifest_rewriting(client):
+    # Unit checks for origin/referer/manifest helpers
+    hosts = build_external_host_set("colab.astrbot.cv", scheme="https")
+    assert rewrite_upstream_origin("https://colab.astrbot.cv", hosts, 8188) == (
+        "http://127.0.0.1:8188",
+        "https://colab.astrbot.cv",
+    )
+    assert rewrite_upstream_origin("https://evil.example", hosts, 8188) == (
+        "https://evil.example",
+        None,
+    )
+    assert (
+        rewrite_upstream_referer("https://colab.astrbot.cv/p/comfy/queue?x=1", hosts, "/p/comfy/", 8188)
+        == "http://127.0.0.1:8188/queue?x=1"
+    )
+    assert (
+        rewrite_access_control_allow_origin("http://127.0.0.1:8188", "http://127.0.0.1:8188", "https://colab.astrbot.cv")
+        == "https://colab.astrbot.cv"
+    )
+    m_out = json.loads(
+        rewrite_manifest_json('{"start_url":"/","icons":[{"src":"/comfy-icon-192.png"}]}', "/p/comfy/")
+    )
+    assert m_out["start_url"] == "/p/comfy/"
+    assert m_out["icons"][0]["src"] == "/p/comfy/comfy-icon-192.png"
+
+    demo_store.reset()
+    await client.post("/api/v1/auth/setup", json={"username": "admin", "password": "AdminPassword123!"})
+    await telemetry_poller.poll_once()
+
+    srv, port = await _start_mock_comfyui_server()
+    handle = ActiveForwardHandle(
+        forward_id="fwd-comfy-1",
+        slug="comfy",
+        endpoint="m-s-demo-a100-01",
+        remote_port=8188,
+        local_host="127.0.0.1",
+        local_port=port,
+        listener=srv,
+    )
+    ssh_mux._forwards[handle.forward_id] = handle
+    try:
+        # 1. Cross-site top-level navigation after login redirect succeeds (Sec-Fetch-Site normalized)
+        r_doc = await client.get(
+            "/p/comfy/",
+            headers={
+                "Host": "colab.astrbot.cv",
+                "X-Forwarded-Proto": "https",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert r_doc.status_code == 200
+        assert 'src="/p/comfy/assets/index-DSOLaEDu.js"' in r_doc.text
+
+        # 2. <script type="module" crossorigin> carries Origin: https://colab.astrbot.cv -> passes ComfyUI 403 check!
+        r_js = await client.get(
+            "/p/comfy/assets/index-DSOLaEDu.js",
+            headers={
+                "Host": "colab.astrbot.cv",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://colab.astrbot.cv",
+                "Referer": "https://colab.astrbot.cv/p/comfy/",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert r_js.status_code == 200
+        assert r_js.headers.get("access-control-allow-origin") == "https://colab.astrbot.cv"
+        assert 'from "/p/comfy/scripts/app.js"' in r_js.text
+        assert 'import("/p/comfy/extensions/core/node.js")' in r_js.text
+        assert f"http://127.0.0.1:{port}/" in r_js.text
+
+        # 3. Genuine cross-site Origin is NOT rewritten and still blocked with 403 by upstream
+        r_evil = await client.get(
+            "/p/comfy/assets/index-DSOLaEDu.js",
+            headers={
+                "Host": "colab.astrbot.cv",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert r_evil.status_code == 403
+
+        # 4. Web App Manifest JSON rewrites icon and start_url paths under /p/comfy/
+        r_manifest = await client.get(
+            "/p/comfy/assets/manifest-PBprzInP.json",
+            headers={"Host": "colab.astrbot.cv", "X-Forwarded-Proto": "https"},
+        )
+        assert r_manifest.status_code == 200
+        manifest_data = r_manifest.json()
+        assert manifest_data["start_url"] == "/p/comfy/"
+        assert manifest_data["icons"][0]["src"] == "/p/comfy/assets/comfy-icon-192.png"
     finally:
         ssh_mux._forwards.pop(handle.forward_id, None)
         srv.close()

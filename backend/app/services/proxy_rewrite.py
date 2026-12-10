@@ -11,6 +11,7 @@ MAX_REWRITE_BYTES = 10 * 1024 * 1024
 
 _HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _CSS_CONTENT_TYPES = frozenset({"text/css"})
+_MANIFEST_CONTENT_TYPES = frozenset({"application/manifest+json"})
 _JS_CONTENT_TYPES = frozenset(
     {
         "application/javascript",
@@ -58,10 +59,10 @@ _CSS_IMPORT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Match explicit static-directory ES module imports inside JS bundles (e.g. import("/assets/foo.js"))
+# Match explicit static-directory ES module imports inside JS bundles (e.g. import("/assets/foo.js"), ComfyUI "/scripts/", "/extensions/")
 _JS_STATIC_IMPORT_RE = re.compile(
     r"""(?P<prefix>(?:\bfrom|\bimport)\s*\(?\s*)(?P<quote>["'])"""
-    r"""(?P<path>/(?:assets|static|_next|_nuxt|chunks)/[^"'\\]+)(?P=quote)"""
+    r"""(?P<path>/(?:assets|static|_next|_nuxt|chunks|scripts|extensions|lib|js|css|fonts|web)/[^"'\\]+)(?P=quote)"""
 )
 
 _HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
@@ -96,7 +97,125 @@ def media_type_base(content_type: str | None) -> str:
 
 def is_rewritable_media_type(content_type: str | None) -> bool:
     base = media_type_base(content_type)
-    return base in _HTML_CONTENT_TYPES or base in _CSS_CONTENT_TYPES or base in _JS_CONTENT_TYPES
+    return (
+        base in _HTML_CONTENT_TYPES
+        or base in _CSS_CONTENT_TYPES
+        or base in _JS_CONTENT_TYPES
+        or base in _MANIFEST_CONTENT_TYPES
+    )
+
+
+def is_manifest_request(content_type: str | None, subpath: str = "") -> bool:
+    """Detect Web App Manifest responses served as application/manifest+json or manifest*.json."""
+    base = media_type_base(content_type)
+    if base in _MANIFEST_CONTENT_TYPES:
+        return True
+    if base == "application/json":
+        filename = subpath.rsplit("/", 1)[-1].lower()
+        if filename.endswith(".webmanifest") or ("manifest" in filename and filename.endswith(".json")):
+            return True
+    return False
+
+
+def normalize_host_port(raw_host: str | None, scheme: str = "") -> str:
+    """Normalize host[:port], stripping default ports (:80 for http, :443 for https)."""
+    host = (raw_host or "").split(",", 1)[0].strip().lower()
+    if not host:
+        return ""
+    low_scheme = scheme.lower()
+    if low_scheme == "https" and host.endswith(":443"):
+        return host[:-4]
+    if low_scheme == "http" and host.endswith(":80"):
+        return host[:-3]
+    return host
+
+
+def build_external_host_set(
+    host_header: str | None,
+    forwarded_host_header: str | None = None,
+    scheme: str = "",
+) -> set[str]:
+    """Collect normalized host[:port] variants identifying the proxy's own external origin."""
+    hosts: set[str] = set()
+    for raw in (forwarded_host_header, host_header):
+        item = (raw or "").split(",", 1)[0].strip().lower()
+        if not item:
+            continue
+        hosts.add(item)
+        if scheme:
+            hosts.add(normalize_host_port(item, scheme))
+        hosts.add(normalize_host_port(item, "https"))
+        hosts.add(normalize_host_port(item, "http"))
+    hosts.discard("")
+    return hosts
+
+
+def origin_matches_hosts(url_or_origin: str | None, external_hosts: set[str]) -> bool:
+    """Return True if the given Origin/Referer URL targets one of external_hosts."""
+    if not url_or_origin or not external_hosts:
+        return False
+    parsed = urlsplit(url_or_origin.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    raw_netloc = parsed.netloc.lower()
+    norm_netloc = normalize_host_port(raw_netloc, parsed.scheme)
+    return raw_netloc in external_hosts or norm_netloc in external_hosts
+
+
+def rewrite_upstream_origin(
+    origin: str | None,
+    external_hosts: set[str],
+    local_port: int,
+) -> tuple[str | None, str | None]:
+    """Rewrite same-origin Origin header to http://127.0.0.1:<local_port> for upstream CSRF/CORS checks.
+
+    Returns (origin_to_forward, matched_client_origin). Genuine cross-site origins are left untouched.
+    """
+    if not origin or not origin.strip():
+        return None, None
+    clean = origin.strip()
+    if origin_matches_hosts(clean, external_hosts):
+        return f"http://127.0.0.1:{local_port}", clean.rstrip("/")
+    return clean, None
+
+
+def rewrite_upstream_referer(
+    referer: str | None,
+    external_hosts: set[str],
+    prefix_path: str,
+    local_port: int,
+) -> str | None:
+    """Rewrite same-origin Referer header to match upstream loopback host and strip sub-path prefix."""
+    if not referer or not referer.strip():
+        return None
+    clean = referer.strip()
+    if not origin_matches_hosts(clean, external_hosts):
+        return clean
+    parsed = urlsplit(clean)
+    path = parsed.path or "/"
+    prefix = _normalize_prefix(prefix_path)
+    if prefix:
+        if path == prefix:
+            path = "/"
+        elif path.startswith(prefix + "/"):
+            path = path[len(prefix) :]
+    rebuilt = f"http://127.0.0.1:{local_port}{path}"
+    if parsed.query:
+        rebuilt += f"?{parsed.query}"
+    if parsed.fragment:
+        rebuilt += f"#{parsed.fragment}"
+    return rebuilt
+
+
+def rewrite_access_control_allow_origin(
+    header_val: str,
+    upstream_origin: str,
+    client_origin: str | None,
+) -> str:
+    """Map upstream's echoed loopback Access-Control-Allow-Origin back to the browser's external Origin."""
+    if client_origin and header_val.strip().rstrip("/") == upstream_origin:
+        return client_origin
+    return header_val
 
 
 def rewrite_location_header(location: str, prefix_path: str, local_port: int) -> str:
@@ -297,6 +416,14 @@ def build_proxy_runtime_shim(prefix_path: str) -> str:
         "}"
         "});"
         "}"
+        'if(window.navigator&&typeof window.navigator.sendBeacon==="function"){'
+        "var origBeacon=window.navigator.sendBeacon.bind(window.navigator);"
+        "window.navigator.sendBeacon=function(u,d){"
+        'if(typeof u==="string")u=rw(u);'
+        "else if(u instanceof URL)u=rw(u.toString());"
+        "return origBeacon(u,d);"
+        "};"
+        "}"
         "})();"
         "</script>"
     )
@@ -395,7 +522,54 @@ def rewrite_html(html_text: str, prefix_path: str) -> str:
     return out
 
 
-def rewrite_response_body(body: bytes, content_type: str | None, prefix_path: str) -> bytes:
+def rewrite_manifest_json(manifest_text: str, prefix_path: str) -> str:
+    """Rewrite root-relative URLs inside a Web App Manifest JSON."""
+    prefix = _normalize_prefix(prefix_path)
+    if not prefix:
+        return manifest_text
+    try:
+        data = json.loads(manifest_text)
+    except (json.JSONDecodeError, TypeError):
+        return manifest_text
+    if not isinstance(data, dict):
+        return manifest_text
+
+    def _rw_field(obj: dict, key: str) -> None:
+        val = obj.get(key)
+        if isinstance(val, str):
+            obj[key] = _rewrite_root_path(val, prefix)
+
+    for key in ("start_url", "scope", "id"):
+        _rw_field(data, key)
+
+    for list_key in ("icons", "screenshots"):
+        items = data.get(list_key)
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    _rw_field(entry, "src")
+
+    shortcuts = data.get("shortcuts")
+    if isinstance(shortcuts, list):
+        for sc in shortcuts:
+            if isinstance(sc, dict):
+                _rw_field(sc, "url")
+                sc_icons = sc.get("icons")
+                if isinstance(sc_icons, list):
+                    for ic in sc_icons:
+                        if isinstance(ic, dict):
+                            _rw_field(ic, "src")
+
+    return json.dumps(data, ensure_ascii=False)
+
+
+def rewrite_response_body(
+    body: bytes,
+    content_type: str | None,
+    prefix_path: str,
+    *,
+    subpath: str = "",
+) -> bytes:
     """Rewrite a buffered response body for sub-path proxying."""
     prefix = _normalize_prefix(prefix_path)
     if not prefix or not body:
@@ -423,6 +597,8 @@ def rewrite_response_body(body: bytes, content_type: str | None, prefix_path: st
         rewritten = rewrite_css(text, prefix)
     elif base in _JS_CONTENT_TYPES:
         rewritten = rewrite_js(text, prefix)
+    elif is_manifest_request(content_type, subpath):
+        rewritten = rewrite_manifest_json(text, prefix)
     else:
         return body
 

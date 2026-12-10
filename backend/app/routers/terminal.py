@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
+import time
 from typing import Literal
+
+import asyncssh
 
 from fastapi import (
     APIRouter,
@@ -31,7 +35,7 @@ from app.security import (
 )
 from app.services.demo_backend import demo_store
 from app.services.runtime_exec import runtime_executor
-from app.services.ssh_mux import ssh_mux
+from app.services.ssh_mux import sanitize_tmux_session, ssh_mux
 
 router = APIRouter(tags=["terminal-exec"])
 
@@ -126,15 +130,28 @@ async def exec_code_stream(
                     output_queue=queue,
                 )
             except Exception as exc:
-                await queue.put({"output_type": "error", "ename": type(exc).__name__, "evalue": str(exc)})
+                await queue.put(
+                    {
+                        "output_type": "error",
+                        "ename": type(exc).__name__,
+                        "evalue": str(exc),
+                        "traceback": [],
+                    }
+                )
+            finally:
                 await queue.put(None)
 
     task = asyncio.create_task(_runner())
 
     async def _gen():
+        yield ": connected\n\n"
         try:
             while True:
-                item = await queue.get()
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
                 if item is None:
                     yield "event: done\ndata: {}\n\n"
                     break
@@ -143,7 +160,15 @@ async def exec_code_stream(
             if not task.done():
                 task.cancel()
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.post("/api/v1/sessions/{endpoint}/ssh/reset")
@@ -218,56 +243,195 @@ async def confirm_drivemount(
     return runtime_executor.confirm_drivemount(mount_id, cancel=payload.cancel)
 
 
-async def _run_demo_terminal(ws: WebSocket, endpoint: str) -> None:
+_DEMO_COMMANDS = [
+    "help",
+    "ls",
+    "pwd",
+    "nvidia-smi",
+    "ps",
+    "cat",
+    "echo",
+    "logs",
+    "seq",
+    "history",
+    "whoami",
+    "uname",
+    "date",
+    "clear",
+    "exit",
+]
+
+
+def _render_demo_logs(count: int) -> str:
+    n = max(1, min(500, count))
+    lines: list[str] = []
+    for i in range(1, n + 1):
+        pct = int(i * 100 / n)
+        filled = max(0, min(20, pct // 5))
+        bar = "█" * filled + "░" * (20 - filled)
+        loss = 1.65 / ((i + 4) ** 0.28)
+        if i % 25 == 0:
+            lines.append(
+                f"\x1b[33m[WARN]\x1b[0m step {i:>3}/{n} 验证集抖动 (val_loss={loss + 0.08:.4f}) |{bar}| {pct:>3}%"
+            )
+        else:
+            lines.append(
+                f"\x1b[90m2026-12-11 03:00:{i % 60:02d}\x1b[0m "
+                f"\x1b[36mstep {i:>3}/{n}\x1b[0m loss=\x1b[32m{loss:.4f}\x1b[0m |{bar}| {pct:>3}%"
+            )
+    return "\r\n".join(lines) + "\r\n"
+
+
+async def _run_demo_terminal(
+    ws: WebSocket,
+    endpoint: str,
+    *,
+    session: str = "colabhub",
+    tmux: bool = True,
+    tmux_mouse: bool = True,
+    binary: bool = False,
+) -> None:
     rt = demo_store.runtimes.get(endpoint)
     if rt is None:
         await ws.send_json({"type": "error", "message": f"Demo runtime {endpoint} is not active"})
         await ws.close()
         return
 
-    prompt = f"\r\n\x1b[1;32mroot@{endpoint}\x1b[0m:\x1b[1;34m/content\x1b[0m# "
-    await ws.send_json(
-        {
-            "type": "output",
-            "data": (
-                f"\x1b[1;36mColab Hub Demo Web Terminal\x1b[0m (connected to {endpoint}, {rt.gpu_name or 'CPU'})\r\n"
-                "Type 'help', 'ls', 'nvidia-smi', 'ps', 'pwd', or 'exit'.\r\n"
-                + prompt
-            ),
-        }
+    async def _send_out(text: str) -> None:
+        if not text:
+            return
+        if binary:
+            await ws.send_bytes(text.encode("utf-8"))
+        else:
+            await ws.send_json({"type": "output", "data": text})
+
+    prompt = f"\x1b[1;32mroot@{endpoint}\x1b[0m:\x1b[1;34m/content\x1b[0m# "
+    mode_desc = f"tmux:{session}" if tmux else "direct-bash"
+    await _send_out(
+        f"\x1b[1;36mColab Hub Demo Web Terminal\x1b[0m (connected to {endpoint}, {rt.gpu_name or 'CPU'}, {mode_desc})\r\n"
+        "Type 'help', 'ls', 'nvidia-smi', 'ps', 'logs', 'pwd', or 'exit'.\r\n\r\n"
+        + prompt
     )
+
     buf = ""
+    history: list[str] = []
+    hist_idx = 0
+    mouse_enabled = tmux_mouse
+
+    def _replace_line(old_text: str, new_text: str) -> str:
+        # Move back to start of line, clear line, redraw prompt + new_text
+        return f"\r\x1b[2K{prompt}{new_text}"
+
     while True:
         raw = await ws.receive_text()
-        msg = json.loads(raw)
-        if msg.get("type") == "resize":
+        try:
+            msg = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
             continue
-        if msg.get("type") != "input":
+        if not isinstance(msg, dict):
             continue
+
+        mtype = msg.get("type")
+        if mtype == "ping":
+            await ws.send_json({"type": "pong", "ts": msg.get("ts")})
+            continue
+        if mtype == "resize":
+            continue
+        if mtype == "tmux_mouse":
+            mouse_enabled = bool(msg.get("enabled", True))
+            await ws.send_json({"type": "tmux_state", "mouse": mouse_enabled, "session": session})
+            continue
+        if mtype == "clear_history":
+            await _send_out("\x1b[3J\x1b[2J\x1b[H" + prompt + buf)
+            continue
+        if mtype != "input":
+            continue
+
         data = str(msg.get("data") or "")
-        for ch in data:
+        out_batch: list[str] = []
+        i = 0
+        n = len(data)
+
+        while i < n:
+            ch = data[i]
+            # Handle ANSI escape sequences (arrows, home/end, SGR mouse, bracketed paste)
+            if ch == "\x1b":
+                if i + 1 < n and data[i + 1] == "[":
+                    j = i + 2
+                    while j < n and not ("@" <= data[j] <= "~"):
+                        j += 1
+                    seq = data[i : j + 1] if j < n else data[i:]
+                    i = j + 1 if j < n else n
+                    if seq == "\x1b[A":  # Up arrow
+                        if history and hist_idx > 0:
+                            hist_idx -= 1
+                            old = buf
+                            buf = history[hist_idx]
+                            out_batch.append(_replace_line(old, buf))
+                    elif seq == "\x1b[B":  # Down arrow
+                        if hist_idx < len(history):
+                            hist_idx += 1
+                            old = buf
+                            buf = history[hist_idx] if hist_idx < len(history) else ""
+                            out_batch.append(_replace_line(old, buf))
+                    # Ignore other CSI sequences (left/right/mouse/paste markers)
+                    continue
+                i += 1
+                continue
+
+            i += 1
             if ch in ("\r", "\n"):
                 cmd = buf.strip()
+                if cmd and (not history or history[-1] != cmd):
+                    history.append(cmd)
+                hist_idx = len(history)
                 buf = ""
                 out = "\r\n"
                 if cmd == "help":
-                    out += "Available demo commands: ls, pwd, nvidia-smi, ps, cat <file>, echo <text>, clear, exit\r\n"
+                    out += (
+                        "Available demo commands:\r\n"
+                        "  ls, pwd, nvidia-smi, ps, cat <file>, echo <text>,\r\n"
+                        "  logs [n], seq [n], history, whoami, uname, date, clear, exit\r\n"
+                    )
                 elif cmd == "pwd":
                     out += "/content\r\n"
+                elif cmd == "whoami":
+                    out += "root\r\n"
+                elif cmd == "uname" or cmd.startswith("uname "):
+                    out += "Linux colab-demo 6.1.85+ #1 SMP x86_64 GNU/Linux\r\n"
+                elif cmd == "date":
+                    out += time.strftime("%a %b %d %H:%M:%S UTC %Y", time.gmtime()) + "\r\n"
+                elif cmd == "history":
+                    for idx, hcmd in enumerate(history, start=1):
+                        out += f"  {idx:>3}  {hcmd}\r\n"
                 elif cmd == "ls":
                     items = demo_store.list_files(endpoint, "content")
-                    out += "  ".join(i["name"] + ("/" if i["type"] == "directory" else "") for i in items) + "\r\n"
+                    out += "  ".join(
+                        (f"\x1b[1;34m{it['name']}/\x1b[0m" if it["type"] == "directory" else it["name"])
+                        for it in items
+                    ) + "\r\n"
                 elif cmd == "nvidia-smi":
                     out += f"| GPU 0: {rt.gpu_name or 'N/A'} | VRAM: {rt.vram_mib} MiB | Status: Active |\r\n"
                 elif cmd == "ps":
                     for p in rt.processes:
                         out += f"{p['pid']:>6}  {p['cpu_pct']:>5.1f}%  {p['rss_mib']:>7.1f}MiB  {p['cmd']}\r\n"
+                elif cmd == "logs" or cmd.startswith("logs ") or cmd == "seq" or cmd.startswith("seq "):
+                    parts = cmd.split()
+                    cnt = 80
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        cnt = int(parts[1])
+                    out += _render_demo_logs(cnt)
                 elif cmd.startswith("cat "):
                     target = cmd[4:].strip().lstrip("/")
                     if not target.startswith("content/"):
                         target = f"content/{target}"
                     try:
-                        out += demo_store.read_file(endpoint, target).decode("utf-8", errors="replace").replace("\n", "\r\n") + "\r\n"
+                        out += (
+                            demo_store.read_file(endpoint, target)
+                            .decode("utf-8", errors="replace")
+                            .replace("\n", "\r\n")
+                            + "\r\n"
+                        )
                     except FileNotFoundError:
                         out += f"cat: {target}: No such file\r\n"
                 elif cmd.startswith("echo "):
@@ -275,22 +439,42 @@ async def _run_demo_terminal(ws: WebSocket, endpoint: str) -> None:
                 elif cmd == "clear":
                     out = "\x1b[2J\x1b[H"
                 elif cmd == "exit":
-                    await ws.send_json({"type": "output", "data": "\r\nlogout\r\n"})
+                    out_batch.append("\r\nlogout\r\n")
+                    await _send_out("".join(out_batch))
+                    await ws.send_json({"type": "exit", "code": 0})
                     await ws.close()
                     return
                 elif cmd:
                     out += f"[demo] ran: {cmd}\r\n"
-                await ws.send_json({"type": "output", "data": out + prompt})
+                out_batch.append(out + prompt)
             elif ch in ("\x7f", "\b"):
                 if buf:
                     buf = buf[:-1]
-                    await ws.send_json({"type": "output", "data": "\b \b"})
-            elif ch == "\x03":
+                    out_batch.append(_replace_line("", buf))
+            elif ch == "\x03":  # Ctrl+C
                 buf = ""
-                await ws.send_json({"type": "output", "data": "^C" + prompt})
-            else:
+                hist_idx = len(history)
+                out_batch.append("^C\r\n" + prompt)
+            elif ch == "\x0c":  # Ctrl+L
+                out_batch.append("\x1b[2J\x1b[H" + prompt + buf)
+            elif ch == "\x15":  # Ctrl+U
+                buf = ""
+                out_batch.append(_replace_line("", ""))
+            elif ch == "\t":  # Tab completion
+                prefix = buf.strip()
+                if prefix and " " not in prefix:
+                    matches = [c for c in _DEMO_COMMANDS if c.startswith(prefix)]
+                    if len(matches) == 1:
+                        buf = matches[0] + " "
+                        out_batch.append(_replace_line("", buf))
+                    elif len(matches) > 1:
+                        out_batch.append("\r\n" + "  ".join(matches) + "\r\n" + prompt + buf)
+            elif ord(ch) >= 32:
                 buf += ch
-                await ws.send_json({"type": "output", "data": ch})
+                out_batch.append(ch)
+
+        if out_batch:
+            await _send_out("".join(out_batch))
 
 
 @router.websocket("/ws/terminal/{endpoint}")
@@ -300,7 +484,11 @@ async def terminal_ws(
     cols: int = Query(default=120, ge=20, le=500),
     rows: int = Query(default=32, ge=8, le=200),
     tmux: bool = Query(default=True),
+    session: str = Query(default="colabhub", max_length=64),
+    tmux_mouse: bool = Query(default=True),
+    binary: bool = Query(default=False),
 ) -> None:
+    safe_session = sanitize_tmux_session(session)
     factory = get_session_factory()
     async with factory() as db:
         principal = await resolve_principal_from_token_or_cookie(
@@ -317,14 +505,21 @@ async def terminal_ws(
             principal=principal,
             target_type="session",
             target_id=endpoint,
-            details={"tmux": tmux},
+            details={"tmux": tmux, "session": safe_session, "tmux_mouse": tmux_mouse},
         )
 
     await ws.accept()
 
     if settings.demo_mode:
         try:
-            await _run_demo_terminal(ws, endpoint)
+            await _run_demo_terminal(
+                ws,
+                endpoint,
+                session=safe_session,
+                tmux=tmux,
+                tmux_mouse=tmux_mouse,
+                binary=binary,
+            )
         except WebSocketDisconnect:
             pass
         return
@@ -332,46 +527,124 @@ async def terminal_ws(
     proc = None
     try:
         async with factory() as db:
-            proc = await ssh_mux.open_pty(db, endpoint, cols=cols, rows=rows, use_tmux=tmux)
+            proc = await ssh_mux.open_pty(
+                db,
+                endpoint,
+                cols=cols,
+                rows=rows,
+                use_tmux=tmux,
+                tmux_session=safe_session,
+                tmux_mouse=tmux_mouse,
+            )
+
+        ws_send_lock = asyncio.Lock()
+        bg_tasks: set[asyncio.Task] = set()
+
+        async def _send_json(payload: dict) -> None:
+            async with ws_send_lock:
+                await ws.send_json(payload)
+
+        async def _send_bytes(payload: bytes) -> None:
+            async with ws_send_lock:
+                await ws.send_bytes(payload)
+
+        def _spawn_bg(coro) -> None:
+            task = asyncio.create_task(coro)
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
 
         async def _ssh_to_ws() -> None:
             assert proc is not None
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             try:
                 while True:
                     chunk = await proc.stdout.read(8192)
                     if not chunk:
                         break
-                    text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else str(chunk)
-                    await ws.send_json({"type": "output", "data": text})
+                    if binary:
+                        payload = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                        await _send_bytes(payload)
+                    else:
+                        if isinstance(chunk, bytes):
+                            text = decoder.decode(chunk, final=False)
+                        else:
+                            text = str(chunk)
+                        if text:
+                            await _send_json({"type": "output", "data": text})
+                if not binary:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        await _send_json({"type": "output", "data": tail})
             except Exception:
                 pass
             finally:
                 try:
-                    await ws.send_json({"type": "exit", "code": proc.exit_status})
+                    await _send_json({"type": "exit", "code": proc.exit_status})
                 except Exception:
                     pass
+
+        async def _apply_tmux_mouse(enabled: bool) -> None:
+            async with factory() as db:
+                ok = await ssh_mux.set_tmux_mouse(db, endpoint, safe_session, enabled)
+            try:
+                await _send_json({"type": "tmux_state", "mouse": enabled, "ok": ok, "session": safe_session})
+            except Exception:
+                pass
+
+        async def _apply_clear_history() -> None:
+            async with factory() as db:
+                await ssh_mux.clear_tmux_history(db, endpoint, safe_session)
 
         async def _ws_to_ssh() -> None:
             assert proc is not None
             while True:
                 raw = await ws.receive_text()
-                msg = json.loads(raw)
+                try:
+                    msg = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
                 mtype = msg.get("type")
-                if mtype == "input":
+                if mtype == "ping":
+                    await _send_json({"type": "pong", "ts": msg.get("ts")})
+                elif mtype == "input":
                     data = msg.get("data") or ""
-                    proc.stdin.write(data.encode("utf-8"))
+                    if data:
+                        proc.stdin.write(data.encode("utf-8"))
+                        try:
+                            await proc.stdin.drain()
+                        except Exception:
+                            pass
                 elif mtype == "resize":
                     c = max(20, min(500, int(msg.get("cols") or 120)))
                     r = max(8, min(200, int(msg.get("rows") or 32)))
                     proc.change_terminal_size(c, r)
+                elif mtype == "tmux_mouse" and tmux:
+                    enabled = bool(msg.get("enabled", True))
+                    _spawn_bg(_apply_tmux_mouse(enabled))
+                elif mtype == "clear_history" and tmux:
+                    _spawn_bg(_apply_clear_history())
 
         t1 = asyncio.create_task(_ssh_to_ws())
         t2 = asyncio.create_task(_ws_to_ssh())
         _, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
         for p in pending:
             p.cancel()
+        for bt in list(bg_tasks):
+            bt.cancel()
     except WebSocketDisconnect:
         pass
+    except asyncssh.ChannelOpenError as exc:
+        try:
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "message": f"SSH channel open failed ({exc}). Click 'Reset SSH' if remote MaxSessions is exhausted.",
+                }
+            )
+        except Exception:
+            pass
     except Exception as exc:
         try:
             await ws.send_json({"type": "error", "message": str(exc)})
@@ -379,8 +652,17 @@ async def terminal_ws(
             pass
     finally:
         if proc is not None:
+            if not tmux:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
             try:
-                proc.terminate()
+                proc.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait_closed(), timeout=2.0)
             except Exception:
                 pass
         try:

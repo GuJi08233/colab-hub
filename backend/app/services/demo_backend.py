@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import stat as _stat
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,7 +27,9 @@ class DemoRuntime:
     managed: bool = True
     kernel_busy: bool = False
     files: dict[str, bytes] = field(default_factory=dict)
+    file_modes: dict[str, str] = field(default_factory=dict)
     processes: list[dict[str, Any]] = field(default_factory=list)
+    listening_ports: list[dict[str, Any]] = field(default_factory=list)
     drive_mounted: bool = False
 
 
@@ -96,6 +99,12 @@ class DemoColabStore:
                 processes=[
                     {"pid": 1421, "user": "root", "cpu_pct": 142.3, "mem_pct": 18.4, "rss_mib": 31200, "vram_mib": 58420, "cmd": "python3 train.py --model llama3-8b", "protected": False},
                     {"pid": 88, "user": "root", "cpu_pct": 0.4, "mem_pct": 0.2, "rss_mib": 320, "vram_mib": 0, "cmd": "jupyter-server --port 8080", "protected": True},
+                ],
+                listening_ports=[
+                    {"port": 8188, "bind_addr": "0.0.0.0", "pid": 2104, "process": "python3", "cmd": "python3 main.py --listen 0.0.0.0 --port 8188", "suggested_label": "ComfyUI", "suggested_slug": "comfyui", "is_reserved": False},
+                    {"port": 7860, "bind_addr": "0.0.0.0", "pid": 2210, "process": "python3", "cmd": "python3 app.py --server-port 7860", "suggested_label": "Gradio", "suggested_slug": "gradio", "is_reserved": False},
+                    {"port": 8000, "bind_addr": "0.0.0.0", "pid": 2305, "process": "vllm", "cmd": "python3 -m vllm.entrypoints.openai.api_server --port 8000", "suggested_label": "vLLM API", "suggested_slug": "vllm", "is_reserved": False},
+                    {"port": 8080, "bind_addr": "127.0.0.1", "pid": 88, "process": "jupyter-server", "cmd": "jupyter-server --port 8080", "suggested_label": "Colab Reserved", "suggested_slug": "colab", "is_reserved": True},
                 ],
             ),
             ep2: DemoRuntime(
@@ -283,6 +292,15 @@ class DemoColabStore:
         dirs: set[str] = set()
         items: list[dict[str, Any]] = []
         now_iso = datetime.now(timezone.utc).isoformat()
+
+        def _fmt_perms(mode_str: str, is_dir: bool) -> str:
+            try:
+                m = int(mode_str, 8)
+            except Exception:
+                m = 0o755 if is_dir else 0o644
+            flag = _stat.S_IFDIR if is_dir else _stat.S_IFREG
+            return _stat.filemode(flag | (m & 0o7777))
+
         for fpath, raw in rt.files.items():
             clean = fpath.strip("/")
             if prefix_slash and not clean.startswith(prefix_slash):
@@ -294,27 +312,89 @@ class DemoColabStore:
                 dname = rel.split("/", 1)[0]
                 if dname not in dirs:
                     dirs.add(dname)
+                    dpath = f"{prefix_slash}{dname}"
+                    dmode = rt.file_modes.get(dpath, "0755")
                     items.append(
                         {
                             "name": dname,
-                            "path": f"{prefix_slash}{dname}",
+                            "path": dpath,
                             "type": "directory",
                             "size": 0,
+                            "mode": dmode,
+                            "perms": _fmt_perms(dmode, True),
+                            "owner": "root",
+                            "group": "root",
                             "last_modified": now_iso,
                         }
                     )
             else:
+                default_m = "0755" if rel.endswith(".sh") else "0644"
+                fmode = rt.file_modes.get(clean, default_m)
                 items.append(
                     {
                         "name": rel,
                         "path": clean,
                         "type": "file",
                         "size": len(raw),
+                        "mode": fmode,
+                        "perms": _fmt_perms(fmode, False),
+                        "owner": "root",
+                        "group": "root",
                         "last_modified": now_iso,
                     }
                 )
         items.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
         return items
+
+    def rename_file(self, endpoint: str, old_path: str, new_path: str) -> None:
+        rt = self.runtimes.get(endpoint)
+        if rt is None:
+            raise FileNotFoundError(f"Runtime {endpoint} not found")
+        old_key = old_path.strip("/")
+        new_key = new_path.strip("/")
+        moved = False
+        for k in list(rt.files.keys()):
+            if k == old_key:
+                rt.files[new_key] = rt.files.pop(k)
+                if k in rt.file_modes:
+                    rt.file_modes[new_key] = rt.file_modes.pop(k)
+                moved = True
+            elif k.startswith(old_key + "/"):
+                target_k = new_key + k[len(old_key) :]
+                rt.files[target_k] = rt.files.pop(k)
+                if k in rt.file_modes:
+                    rt.file_modes[target_k] = rt.file_modes.pop(k)
+                moved = True
+        if not moved:
+            raise FileNotFoundError(f"Path /{old_key} not found")
+
+    def chmod_file(self, endpoint: str, path: str, mode: str, recursive: bool = False) -> None:
+        rt = self.runtimes.get(endpoint)
+        if rt is None:
+            raise FileNotFoundError(f"Runtime {endpoint} not found")
+        key = path.strip("/")
+        norm_mode = mode.zfill(4)
+        matched = False
+        if key in rt.files:
+            rt.file_modes[key] = norm_mode
+            matched = True
+        else:
+            prefix = key + "/"
+            for k in list(rt.files.keys()):
+                if k.startswith(prefix):
+                    matched = True
+                    if recursive:
+                        rt.file_modes[k] = norm_mode
+            if matched:
+                rt.file_modes[key] = norm_mode
+        if not matched:
+            raise FileNotFoundError(f"Path /{key} not found")
+
+    def list_listening_ports(self, endpoint: str) -> list[dict[str, Any]]:
+        rt = self.runtimes.get(endpoint)
+        if rt is None:
+            raise FileNotFoundError(f"Runtime {endpoint} not found")
+        return list(rt.listening_ports)
 
     def read_file(self, endpoint: str, path: str) -> bytes:
         rt = self.runtimes.get(endpoint)

@@ -32,13 +32,18 @@ from app.security import (
     resolve_principal_from_token_or_cookie,
 )
 from app.services.vm_ops import (
+    batch_delete_vm_paths,
+    chmod_vm_paths,
     delete_vm_path,
     kill_vm_process,
     list_vm_files,
+    list_vm_listening_ports,
     list_vm_processes,
     mkdir_vm_path,
     preview_vm_file,
     read_vm_file_bytes,
+    rename_vm_path,
+    save_vm_file_content,
     tail_vm_log,
     upload_vm_file,
 )
@@ -60,6 +65,27 @@ class UploadBase64Request(BaseModel):
 class KillProcessRequest(BaseModel):
     pid: int = Field(..., ge=2)
     force: bool = False
+
+
+class RenamePathRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    new_name: str | None = Field(default=None, max_length=255)
+    new_path: str | None = Field(default=None, max_length=512)
+
+
+class ChmodPathsRequest(BaseModel):
+    paths: list[str] = Field(..., min_length=1)
+    mode: str = Field(..., pattern=r"^[0-7]{3,4}$")
+    recursive: bool = False
+
+
+class BatchDeletePathsRequest(BaseModel):
+    paths: list[str] = Field(..., min_length=1)
+
+
+class SaveFileContentRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str = Field(default="")
 
 
 # ---- Files ----
@@ -218,6 +244,135 @@ async def remove_file(
         details={"path": res["path"]},
     )
     return res
+
+
+@router.post("/api/v1/sessions/{endpoint}/files/rename")
+async def rename_file_or_dir(
+    endpoint: str,
+    payload: RenamePathRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        res = await rename_vm_path(
+            db,
+            endpoint,
+            payload.path,
+            new_name=payload.new_name,
+            new_path=payload.new_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    await record_audit(
+        db,
+        action="file.rename",
+        principal=principal,
+        target_type="session",
+        target_id=endpoint,
+        request=request,
+        details={"old_path": res["old_path"], "new_path": res["new_path"]},
+    )
+    return res
+
+
+@router.post("/api/v1/sessions/{endpoint}/files/chmod")
+async def chmod_files(
+    endpoint: str,
+    payload: ChmodPathsRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        res = await chmod_vm_paths(
+            db,
+            endpoint,
+            payload.paths,
+            payload.mode,
+            recursive=payload.recursive,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    await record_audit(
+        db,
+        action="file.chmod",
+        principal=principal,
+        target_type="session",
+        target_id=endpoint,
+        request=request,
+        details={"mode": res["mode"], "paths": res["paths"], "recursive": res["recursive"]},
+    )
+    return res
+
+
+@router.post("/api/v1/sessions/{endpoint}/files/batch-delete")
+async def batch_delete_files(
+    endpoint: str,
+    payload: BatchDeletePathsRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    res = await batch_delete_vm_paths(db, endpoint, payload.paths)
+    await record_audit(
+        db,
+        action="file.batch_delete",
+        principal=principal,
+        target_type="session",
+        target_id=endpoint,
+        request=request,
+        details={"deleted": res["deleted"], "error_count": len(res["errors"])},
+    )
+    return res
+
+
+@router.put("/api/v1/sessions/{endpoint}/files/content")
+async def save_file_text(
+    endpoint: str,
+    payload: SaveFileContentRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        res = await save_vm_file_content(db, endpoint, payload.path, payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    await record_audit(
+        db,
+        action="file.edit",
+        principal=principal,
+        target_type="session",
+        target_id=endpoint,
+        request=request,
+        details={"path": res["path"], "size": res["size"]},
+    )
+    return res
+
+
+@router.get("/api/v1/sessions/{endpoint}/ports")
+async def get_listening_ports(
+    endpoint: str,
+    _principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        return await list_vm_listening_ports(db, endpoint)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
 # ---- Logs ----

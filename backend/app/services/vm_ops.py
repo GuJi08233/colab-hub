@@ -8,6 +8,8 @@ import json
 import logging
 import mimetypes
 import posixpath
+import re
+import shlex
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -17,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models import SessionMeta
+from app.models import PortForward, SessionMeta
 from app.services.colab_manager import colab_manager
 from app.services.demo_backend import demo_store
 from app.services.log_parser import parse_log_analysis
@@ -75,11 +77,100 @@ def _contents_headers_params(token: str) -> tuple[dict[str, str], dict[str, str]
 
 # ---- Files ----
 
+_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
+
+_LIST_DIR_PY = r'''
+import json, os, pwd, grp, stat, sys
+from datetime import datetime, timezone
+
+target = sys.argv[1]
+if not os.path.exists(target):
+    print("__CH_ERR__NOT_FOUND")
+    sys.exit(2)
+
+entries = []
+if os.path.isdir(target):
+    names = os.listdir(target)
+    base = target
+else:
+    names = [os.path.basename(target)]
+    base = os.path.dirname(target) or "/"
+
+for name in names:
+    full = os.path.join(base, name)
+    try:
+        st = os.lstat(full)
+        is_link = stat.S_ISLNK(st.st_mode)
+        link_target = None
+        if is_link:
+            try:
+                link_target = os.readlink(full)
+                st_follow = os.stat(full)
+                is_dir = stat.S_ISDIR(st_follow.st_mode)
+                size = st_follow.st_size
+            except OSError:
+                is_dir = False
+                size = st.st_size
+        else:
+            is_dir = stat.S_ISDIR(st.st_mode)
+            size = 0 if is_dir else st.st_size
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            owner = str(st.st_uid)
+        try:
+            group = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            group = str(st.st_gid)
+        rel_path = full.lstrip("/")
+        entries.append({
+            "name": name,
+            "path": rel_path,
+            "type": "directory" if is_dir else "file",
+            "is_symlink": is_link,
+            "symlink_target": link_target,
+            "size": int(size),
+            "mode": f"{stat.S_IMODE(st.st_mode):04o}",
+            "perms": stat.filemode(st.st_mode),
+            "owner": owner,
+            "group": group,
+            "last_modified": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        })
+    except OSError:
+        continue
+
+entries.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
+print("__CH_FILES__" + json.dumps(entries))
+'''
+
+
 async def list_vm_files(db: AsyncSession, endpoint: str, path: str = "content") -> dict[str, Any]:
     clean = _clean_rel_path(path)
     if settings.demo_mode:
         items = demo_store.list_files(endpoint, clean)
-        return {"endpoint": endpoint, "path": clean, "items": items}
+        return {"endpoint": endpoint, "path": clean, "items": items, "detailed": True}
+
+    # Prefer rich SSH stat listing (permissions, owner, group, symlinks, exact mtime)
+    try:
+        b64 = base64.b64encode(_LIST_DIR_PY.encode("utf-8")).decode("ascii")
+        abs_target = "/" + clean if clean else "/"
+        rc, out, _ = await ssh_mux.run_command(
+            db,
+            endpoint,
+            f"python3 -c \"import base64, sys; exec(base64.b64decode('{b64}').decode())\" {shlex.quote(abs_target)}",
+            timeout=15.0,
+        )
+        if "__CH_ERR__NOT_FOUND" in out:
+            raise FileNotFoundError(f"Path /{clean} not found")
+        if rc == 0:
+            for line in out.splitlines():
+                if line.startswith("__CH_FILES__"):
+                    items = json.loads(line[len("__CH_FILES__") :])
+                    return {"endpoint": endpoint, "path": clean, "items": items, "detailed": True}
+    except FileNotFoundError:
+        raise
+    except Exception:
+        pass
 
     _, url, token = await _get_session_proxy(db, endpoint)
     headers, params = _contents_headers_params(token)
@@ -94,17 +185,22 @@ async def list_vm_files(db: AsyncSession, endpoint: str, path: str = "content") 
         raw_items = data.get("content") if data.get("type") == "directory" else [data]
         items = []
         for entry in raw_items or []:
+            is_dir = entry.get("type") == "directory"
             items.append(
                 {
                     "name": entry.get("name", ""),
                     "path": (entry.get("path") or "").lstrip("/"),
-                    "type": "directory" if entry.get("type") == "directory" else "file",
+                    "type": "directory" if is_dir else "file",
                     "size": int(entry.get("size") or 0),
+                    "mode": None,
+                    "perms": None,
+                    "owner": None,
+                    "group": None,
                     "last_modified": entry.get("last_modified"),
                 }
             )
         items.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
-        return {"endpoint": endpoint, "path": clean, "items": items}
+        return {"endpoint": endpoint, "path": clean, "items": items, "detailed": False}
 
     return await asyncio.to_thread(_fetch)
 
@@ -275,6 +371,281 @@ async def delete_vm_path(db: AsyncSession, endpoint: str, path: str) -> dict[str
 
     await asyncio.to_thread(_del)
     return {"ok": True, "path": clean}
+
+
+async def rename_vm_path(
+    db: AsyncSession,
+    endpoint: str,
+    path: str,
+    *,
+    new_name: str | None = None,
+    new_path: str | None = None,
+) -> dict[str, Any]:
+    clean = _clean_rel_path(path)
+    if clean in PROTECTED_PATHS:
+        raise ValueError(f"Refusing to rename protected path /{clean}")
+
+    if new_path and new_path.strip():
+        target = _clean_rel_path(new_path)
+    elif new_name and new_name.strip():
+        safe = posixpath.basename(new_name.strip())
+        if not safe or safe in (".", ".."):
+            raise ValueError("Invalid target filename")
+        parent = posixpath.dirname(clean)
+        target = f"{parent}/{safe}" if parent else safe
+    else:
+        raise ValueError("Either new_name or new_path must be provided")
+
+    if target in PROTECTED_PATHS:
+        raise ValueError(f"Refusing to overwrite protected path /{target}")
+    if target == clean:
+        return {"ok": True, "old_path": clean, "new_path": target}
+
+    if settings.demo_mode:
+        demo_store.rename_file(endpoint, clean, target)
+        return {"ok": True, "old_path": clean, "new_path": target}
+
+    # Prefer SFTP rename / SSH mv
+    try:
+        rc, _, err = await ssh_mux.run_command(
+            db,
+            endpoint,
+            f"mv -- {shlex.quote('/' + clean)} {shlex.quote('/' + target)}",
+            timeout=15.0,
+        )
+        if rc == 0:
+            return {"ok": True, "old_path": clean, "new_path": target, "via": "ssh"}
+        if "No such file" in err:
+            raise FileNotFoundError(f"/{clean} not found")
+        raise RuntimeError(err.strip() or f"mv exited {rc}")
+    except FileNotFoundError:
+        raise
+    except Exception:
+        pass
+
+    # Fallback: Jupyter Contents API PATCH
+    _, url, token = await _get_session_proxy(db, endpoint)
+    headers, params = _contents_headers_params(token)
+
+    def _patch() -> None:
+        api_url = f"{url.rstrip('/')}/api/contents/{quote(clean, safe='/')}"
+        r = requests.patch(api_url, headers=headers, params=params, json={"path": target}, timeout=20)
+        if r.status_code == 404:
+            raise FileNotFoundError(f"/{clean} not found")
+        r.raise_for_status()
+
+    await asyncio.to_thread(_patch)
+    return {"ok": True, "old_path": clean, "new_path": target, "via": "contents"}
+
+
+async def chmod_vm_paths(
+    db: AsyncSession,
+    endpoint: str,
+    paths: list[str],
+    mode: str,
+    *,
+    recursive: bool = False,
+) -> dict[str, Any]:
+    clean_mode = (mode or "").strip()
+    if not _OCTAL_MODE_RE.fullmatch(clean_mode):
+        raise ValueError("Mode must be a 3 or 4 digit octal string (e.g. '755' or '0644')")
+    cleaned_paths = [_clean_rel_path(p) for p in paths if (p or "").strip()]
+    if not cleaned_paths:
+        raise ValueError("At least one path is required")
+    for p in cleaned_paths:
+        if p in ("", "root", "etc", "usr", "bin"):
+            raise ValueError(f"Refusing to chmod protected system path /{p}")
+
+    if settings.demo_mode:
+        for p in cleaned_paths:
+            demo_store.chmod_file(endpoint, p, clean_mode, recursive=recursive)
+        return {"ok": True, "mode": clean_mode.zfill(4), "paths": cleaned_paths, "recursive": recursive}
+
+    flag = "-R " if recursive else ""
+    quoted = " ".join(shlex.quote("/" + p) for p in cleaned_paths)
+    cmd = f"chmod {flag}{shlex.quote(clean_mode)} -- {quoted}"
+    try:
+        rc, _, err = await ssh_mux.run_command(db, endpoint, cmd, timeout=20.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"chmod exited {rc}")
+        return {"ok": True, "mode": clean_mode.zfill(4), "paths": cleaned_paths, "recursive": recursive, "via": "ssh"}
+    except Exception:
+        await runtime_executor.execute_code(db, endpoint, cmd, kind="shell", timeout=20.0)
+        return {"ok": True, "mode": clean_mode.zfill(4), "paths": cleaned_paths, "recursive": recursive, "via": "kernel"}
+
+
+async def batch_delete_vm_paths(
+    db: AsyncSession,
+    endpoint: str,
+    paths: list[str],
+) -> dict[str, Any]:
+    deleted: list[str] = []
+    errors: list[dict[str, str]] = []
+    for raw in paths:
+        try:
+            res = await delete_vm_path(db, endpoint, raw)
+            deleted.append(res["path"])
+        except Exception as exc:
+            errors.append({"path": raw, "error": str(exc)})
+    return {"ok": len(errors) == 0, "deleted": deleted, "errors": errors}
+
+
+async def save_vm_file_content(
+    db: AsyncSession,
+    endpoint: str,
+    path: str,
+    content: str,
+) -> dict[str, Any]:
+    clean = _clean_rel_path(path)
+    if clean in PROTECTED_PATHS:
+        raise ValueError(f"Refusing to overwrite protected path /{clean}")
+    parent = posixpath.dirname(clean)
+    fname = posixpath.basename(clean)
+    if not fname:
+        raise ValueError("Invalid file path")
+    return await upload_vm_file(db, endpoint, parent, fname, content.encode("utf-8"))
+
+
+# ---- Listening TCP Port Scanner ----
+
+_SCAN_PORTS_PY = r'''
+import json, os, re, subprocess
+
+def _suggest(port, proc, cmd):
+    low = (proc + " " + cmd).lower()
+    if "comfy" in low or port == 8188:
+        return "ComfyUI", "comfyui"
+    if "gradio" in low or port == 7860:
+        return "Gradio UI", "gradio"
+    if "vllm" in low:
+        return "vLLM API", "vllm"
+    if "ollama" in low or port == 11434:
+        return "Ollama", "ollama"
+    if "tensorboard" in low or port == 6006:
+        return "TensorBoard", "tensorboard"
+    if "astrbot" in low or port == 6185:
+        return "AstrBot", "astrbot"
+    if "streamlit" in low or port == 8501:
+        return "Streamlit", "streamlit"
+    if "open-webui" in low or "open_webui" in low:
+        return "Open WebUI", "openwebui"
+    if "code-server" in low:
+        return "Code Server", "vscode"
+    if "uvicorn" in low or "fastapi" in low:
+        return "FastAPI", f"api-{port}"
+    if "node" in low or "vite" in low:
+        return "Web App", f"web-{port}"
+    if port == 8080:
+        return "Colab Reserved", "colab"
+    return (proc or f"port-{port}"), f"p{port}"
+
+def _read_cmdline(pid):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        return " ".join(p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p)[:220]
+    except Exception:
+        return ""
+
+ports_map = {}
+try:
+    out = subprocess.check_output(["ss", "-tlnpH"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3]
+        m_port = re.search(r":(\d+)$", local)
+        if not m_port:
+            continue
+        port = int(m_port.group(1))
+        bind = local[: m_port.start()].strip("[]") or "0.0.0.0"
+        pid = None
+        proc = ""
+        rest = " ".join(parts[5:]) if len(parts) > 5 else ""
+        m_proc = re.search(r'"([^"]+)",pid=(\d+)', rest)
+        if m_proc:
+            proc = m_proc.group(1)
+            pid = int(m_proc.group(2))
+        cmd = _read_cmdline(pid) if pid else ""
+        if port not in ports_map or (not ports_map[port]["pid"] and pid):
+            label, slug = _suggest(port, proc, cmd)
+            ports_map[port] = {
+                "port": port,
+                "bind_addr": bind,
+                "pid": pid,
+                "process": proc or "unknown",
+                "cmd": cmd,
+                "suggested_label": label,
+                "suggested_slug": slug,
+                "is_reserved": port == 8080,
+            }
+except Exception:
+    # Fallback: parse /proc/net/tcp & /proc/net/tcp6
+    for proto_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(proto_file, "r", encoding="utf-8") as f:
+                for line in f.readlines()[1:]:
+                    cols = line.split()
+                    if len(cols) < 4 or cols[3] != "0A":  # LISTEN
+                        continue
+                    port = int(cols[1].split(":")[1], 16)
+                    if port not in ports_map:
+                        label, slug = _suggest(port, "", "")
+                        ports_map[port] = {
+                            "port": port,
+                            "bind_addr": "0.0.0.0",
+                            "pid": None,
+                            "process": "listening",
+                            "cmd": "",
+                            "suggested_label": label,
+                            "suggested_slug": slug,
+                            "is_reserved": port == 8080,
+                        }
+        except Exception:
+            pass
+
+items = sorted(ports_map.values(), key=lambda x: (x["is_reserved"], x["port"]))
+print("__CH_PORTS__" + json.dumps(items))
+'''
+
+
+async def list_vm_listening_ports(db: AsyncSession, endpoint: str) -> dict[str, Any]:
+    existing_fwds = (
+        await db.execute(select(PortForward).where(PortForward.endpoint == endpoint))
+    ).scalars().all()
+    forwarded_ports = {f.remote_port for f in existing_fwds if ssh_mux.get_active_forward(f.id) is not None}
+
+    if settings.demo_mode:
+        ports = demo_store.list_listening_ports(endpoint)
+        enriched = [{**p, "already_forwarded": p["port"] in forwarded_ports} for p in ports]
+        return {"endpoint": endpoint, "method": "demo", "ports": enriched}
+
+    b64 = base64.b64encode(_SCAN_PORTS_PY.encode("utf-8")).decode("ascii")
+    raw_out = ""
+    method = "ssh"
+    try:
+        rc, out, err = await ssh_mux.run_command(
+            db,
+            endpoint,
+            f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\"",
+            timeout=15.0,
+        )
+        if rc != 0:
+            raise RuntimeError(err or f"exit {rc}")
+        raw_out = out
+    except Exception:
+        method = "kernel"
+        outputs = await runtime_executor.execute_code(db, endpoint, _SCAN_PORTS_PY, timeout=20.0)
+        raw_out = "\n".join(o.get("text") or "" for o in outputs)
+
+    ports: list[dict[str, Any]] = []
+    for line in raw_out.splitlines():
+        if line.startswith("__CH_PORTS__"):
+            ports = json.loads(line[len("__CH_PORTS__") :])
+            break
+    for p in ports:
+        p["already_forwarded"] = p.get("port") in forwarded_ports
+    return {"endpoint": endpoint, "method": method, "ports": ports}
 
 
 # ---- Log Tail ----

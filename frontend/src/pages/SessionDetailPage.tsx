@@ -4,16 +4,15 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   ArrowLeft,
+  BookmarkPlus,
+  BookOpen,
   Code2,
-  Download,
   ExternalLink,
   FileText,
   Folder,
-  FolderPlus,
   HardDrive,
   HeartPulse,
   Network,
-  Pin,
   Play,
   RefreshCw,
   RotateCw,
@@ -21,8 +20,6 @@ import {
   Skull,
   Square,
   Terminal as TermIcon,
-  Trash2,
-  Upload,
 } from "lucide-react";
 import {
   CartesianGrid,
@@ -33,9 +30,11 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { apiFetch, buildWsUrl, PortForwardItem, SessionItem } from "../api/client";
+import { apiFetch, buildWsUrl, CodeTemplateItem, SessionItem } from "../api/client";
+import { PortForwardsPanel } from "../components/PortForwardsPanel";
+import { RemoteFilesView } from "../components/RemoteFilesView";
 import { TerminalView } from "../components/TerminalView";
-import { Badge, Button, Card, formatBytes, formatDuration, Modal, ProgressBar, statusTone } from "../components/UiKit";
+import { Badge, Button, Card, formatDuration, Modal, ProgressBar, statusTone } from "../components/UiKit";
 
 type TabKey = "telemetry" | "terminal" | "exec" | "files" | "logs" | "processes" | "forwards";
 
@@ -47,6 +46,17 @@ export function SessionDetailPage() {
 
   const tab = (searchParams.get("tab") as TabKey) || "telemetry";
   const setTab = (t: TabKey) => setSearchParams({ tab: t });
+
+  // Keep Web Terminal mounted once visited so switching tabs preserves PTY & scrollback
+  const [terminalMounted, setTerminalMounted] = useState(tab === "terminal");
+  useEffect(() => {
+    setTerminalMounted(tab === "terminal");
+  }, [endpoint]);
+  useEffect(() => {
+    if (tab === "terminal") {
+      setTerminalMounted(true);
+    }
+  }, [tab]);
 
   const { data: session, refetch } = useQuery<SessionItem>({
     queryKey: ["session", endpoint],
@@ -106,23 +116,24 @@ export function SessionDetailPage() {
     };
   }, [endpoint]);
 
-  // Code Exec state
+  // Code Exec state + template one-click fill
   const [execKind, setExecKind] = useState<"python" | "shell">("python");
   const [execCode, setExecCode] = useState("import torch\nprint('CUDA:', torch.cuda.is_available())");
   const [execOutputs, setExecOutputs] = useState<any[]>([]);
   const [execRunning, setExecRunning] = useState(false);
+  const [execDoneInfo, setExecDoneInfo] = useState<string>("");
+  const execAbortRef = useRef<AbortController | null>(null);
+  const [selectedTplId, setSelectedTplId] = useState("");
+  const [selectedTplDetail, setSelectedTplDetail] = useState<CodeTemplateItem | null>(null);
+  const [selectedCellIdx, setSelectedCellIdx] = useState<string>("all");
+  const [saveTplModal, setSaveTplModal] = useState(false);
+  const [saveTplName, setSaveTplName] = useState("");
+  const [saveTplSaving, setSaveTplSaving] = useState(false);
 
-  // Files state
-  const [filePath, setFilePath] = useState("content");
-  const [previewFile, setPreviewFile] = useState<any>(null);
-  const [newFolder, setNewFolder] = useState("");
-  const { data: filesData, refetch: refetchFiles } = useQuery({
-    queryKey: ["files", endpoint, filePath],
-    queryFn: () =>
-      apiFetch<{ items: any[] }>(
-        `/api/v1/sessions/${encodeURIComponent(endpoint)}/files?path=${encodeURIComponent(filePath)}`
-      ),
-    enabled: tab === "files" && !!endpoint,
+  const { data: localTemplates = [] } = useQuery<CodeTemplateItem[]>({
+    queryKey: ["templates"],
+    queryFn: () => apiFetch<CodeTemplateItem[]>("/api/v1/templates"),
+    enabled: tab === "exec",
   });
 
   // Live logs state
@@ -159,17 +170,6 @@ export function SessionDetailPage() {
       apiFetch<{ method: string; processes: any[] }>(`/api/v1/sessions/${encodeURIComponent(endpoint)}/processes`),
     enabled: tab === "processes" && !!endpoint,
     refetchInterval: 8000,
-  });
-
-  // Forwards state
-  const [fwdPort, setFwdPort] = useState(7860);
-  const [fwdSlug, setFwdSlug] = useState("");
-  const [fwdLabel, setFwdLabel] = useState("Web UI");
-  const [fwdProto, setFwdProto] = useState<"http" | "tcp">("http");
-  const { data: forwards = [], refetch: refetchForwards } = useQuery<PortForwardItem[]>({
-    queryKey: ["forwards", endpoint],
-    queryFn: () => apiFetch<PortForwardItem[]>(`/api/v1/forwards?endpoint=${encodeURIComponent(endpoint)}`),
-    enabled: tab === "forwards" && !!endpoint,
   });
 
   const saveMeta = async () => {
@@ -316,16 +316,105 @@ export function SessionDetailPage() {
     }
   };
 
+  const applyTemplateToExec = async (tplId: string) => {
+    setSelectedTplId(tplId);
+    if (!tplId) {
+      setSelectedTplDetail(null);
+      return;
+    }
+    try {
+      const detail = await apiFetch<CodeTemplateItem>(`/api/v1/templates/${encodeURIComponent(tplId)}`);
+      setSelectedTplDetail(detail);
+      setSelectedCellIdx("all");
+      if (detail.kind === "shell") {
+        setExecKind("shell");
+        setExecCode(detail.content || "");
+      } else if (detail.kind === "notebook") {
+        setExecKind("python");
+        setExecCode(detail.merged_code || detail.content || "");
+      } else {
+        setExecKind("python");
+        setExecCode(detail.content || "");
+      }
+    } catch (e: any) {
+      alert(e.message || "加载模板失败");
+    }
+  };
+
+  const handleSelectNotebookCell = (val: string) => {
+    setSelectedCellIdx(val);
+    if (!selectedTplDetail?.notebook) return;
+    if (val === "all") {
+      setExecCode(selectedTplDetail.merged_code || "");
+    } else {
+      const idx = Number(val);
+      const cell = selectedTplDetail.notebook.cells.find((c) => c.index === idx);
+      if (cell) setExecCode(cell.source || "");
+    }
+  };
+
+  const saveCurrentCodeAsTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saveTplName.trim() || !execCode.trim()) return;
+    setSaveTplSaving(true);
+    try {
+      await apiFetch("/api/v1/templates", {
+        method: "POST",
+        body: JSON.stringify({
+          name: saveTplName.trim(),
+          kind: execKind,
+          content: execCode,
+          tags: ["exec"],
+        }),
+      });
+      setSaveTplModal(false);
+      setSaveTplName("");
+      qc.invalidateQueries({ queryKey: ["templates"] });
+      alert("已保存到本地模板库！");
+    } catch (err: any) {
+      alert(err.message || "保存失败");
+    } finally {
+      setSaveTplSaving(false);
+    }
+  };
+
+  const stopStreamExec = () => {
+    if (execAbortRef.current) {
+      execAbortRef.current.abort();
+      execAbortRef.current = null;
+    }
+  };
+
   const runStreamExec = async () => {
+    stopStreamExec();
+    const ctrl = new AbortController();
+    execAbortRef.current = ctrl;
+    const startedAt = Date.now();
     setExecRunning(true);
     setExecOutputs([]);
+    setExecDoneInfo("");
+    let receivedCount = 0;
     try {
       const resp = await fetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/exec/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
+        signal: ctrl.signal,
         body: JSON.stringify({ code: execCode, kind: execKind, timeout_sec: 300 }),
       });
+      if (!resp.ok) {
+        let errMsg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          errMsg = j.detail || j.error || errMsg;
+        } catch {
+          const txt = await resp.text().catch(() => "");
+          if (txt) errMsg = txt.slice(0, 300);
+        }
+        setExecOutputs([{ output_type: "error", ename: "RequestError", evalue: errMsg, traceback: [] }]);
+        setExecDoneInfo("请求失败");
+        return;
+      }
       const reader = resp.body?.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -341,6 +430,7 @@ export function SessionDetailPage() {
             try {
               const obj = JSON.parse(line.slice(6));
               if (obj && Object.keys(obj).length > 0) {
+                receivedCount += 1;
                 setExecOutputs((prev) => [...prev, obj]);
               }
             } catch {
@@ -349,21 +439,22 @@ export function SessionDetailPage() {
           }
         }
       }
+      const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+      setExecDoneInfo(receivedCount > 0 ? `执行完成 (${sec}s)` : `执行完成，无输出 (${sec}s)`);
+    } catch (err: any) {
+      if (err?.name === "AbortError") {
+        setExecDoneInfo("已取消本次流式监听");
+      } else {
+        setExecOutputs((prev) => [
+          ...prev,
+          { output_type: "error", ename: "StreamError", evalue: err?.message || String(err), traceback: [] },
+        ]);
+        setExecDoneInfo("连接中断");
+      }
     } finally {
+      execAbortRef.current = null;
       setExecRunning(false);
     }
-  };
-
-  const handleUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const fd = new FormData();
-    fd.append("dir_path", filePath);
-    fd.append("file", files[0]);
-    await apiFetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/files/upload`, {
-      method: "POST",
-      body: fd,
-    });
-    refetchFiles();
   };
 
   const pinLog = async (path: string) => {
@@ -636,14 +727,18 @@ export function SessionDetailPage() {
         </div>
       )}
 
-      {/* TAB 2: WEB TERMINAL */}
-      {tab === "terminal" && <TerminalView endpoint={endpoint} />}
+      {/* TAB 2: WEB TERMINAL (kept mounted once opened so switching tabs does not drop PTY/scrollback) */}
+      {terminalMounted && (
+        <div className={tab === "terminal" ? "block" : "hidden"}>
+          <TerminalView key={endpoint} endpoint={endpoint} visible={tab === "terminal"} />
+        </div>
+      )}
 
       {/* TAB 3: ONLINE CODE EXEC */}
       {tab === "exec" && (
         <div className="grid gap-4 lg:grid-cols-2">
           <Card className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex gap-1.5">
                 <Button size="sm" variant={execKind === "python" ? "primary" : "secondary"} onClick={() => setExecKind("python")}>
                   Python (Jupyter Kernel)
@@ -652,22 +747,91 @@ export function SessionDetailPage() {
                   Shell (Bash)
                 </Button>
               </div>
-              <Button size="sm" onClick={runStreamExec} disabled={execRunning}>
-                <Play className="h-3.5 w-3.5" /> {execRunning ? "执行中..." : "流式运行"}
-              </Button>
+              <div className="flex gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setSaveTplName("");
+                    setSaveTplModal(true);
+                  }}
+                  title="将当前代码保存为本地模板"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5" /> 存为模板
+                </Button>
+                {execRunning ? (
+                  <Button size="sm" variant="danger" onClick={stopStreamExec}>
+                    <Square className="h-3.5 w-3.5" /> 取消
+                  </Button>
+                ) : (
+                  <Button size="sm" onClick={runStreamExec} disabled={!execCode.trim()}>
+                    <Play className="h-3.5 w-3.5" /> 流式运行
+                  </Button>
+                )}
+              </div>
             </div>
+
+            {/* Template One-Click Fill Bar */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-100/70 p-2 text-xs dark:border-slate-800 dark:bg-slate-950/70">
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <select
+                value={selectedTplId}
+                onChange={(e) => void applyTemplateToExec(e.target.value)}
+                className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              >
+                <option value="">-- 从本地模板库一键填充 ({localTemplates.length}) --</option>
+                {localTemplates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    [{tpl.kind}] {tpl.name} ({tpl.filename})
+                  </option>
+                ))}
+              </select>
+              {selectedTplDetail?.kind === "notebook" && selectedTplDetail.notebook && (
+                <select
+                  value={selectedCellIdx}
+                  onChange={(e) => handleSelectNotebookCell(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                >
+                  <option value="all">合并全部代码 Cell</option>
+                  {selectedTplDetail.notebook.cells
+                    .filter((c) => c.cell_type === "code")
+                    .map((c) => (
+                      <option key={c.index} value={String(c.index)}>
+                        Cell #{c.index + 1}
+                      </option>
+                    ))}
+                </select>
+              )}
+              <Link to="/sources" className="text-[11px] text-indigo-400 hover:underline">
+                管理模板
+              </Link>
+            </div>
+
             <textarea
               value={execCode}
               onChange={(e) => setExecCode(e.target.value)}
-              rows={14}
+              rows={15}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
           </Card>
 
           <Card className="space-y-2">
-            <div className="text-xs font-semibold text-slate-400">实时流式输出</div>
-            <div className="h-[340px] overflow-y-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-200">
-              {execOutputs.length === 0 && <div className="text-slate-500">运行结果将在此实时流式展示...</div>}
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-400">实时流式输出</span>
+              <div className="flex items-center gap-2">
+                {execRunning && <Badge tone="amber">执行中...</Badge>}
+                {!execRunning && execDoneInfo && <Badge tone="emerald">{execDoneInfo}</Badge>}
+              </div>
+            </div>
+            <div className="h-[390px] overflow-y-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-200">
+              {execOutputs.length === 0 && !execRunning && (
+                <div className="text-slate-500">
+                  {execDoneInfo || "运行结果将在此实时流式展示..."}
+                </div>
+              )}
+              {execOutputs.length === 0 && execRunning && (
+                <div className="text-amber-300">正在连接 Colab 内核并执行，请稍候...</div>
+              )}
               {execOutputs.map((out, idx) => (
                 <div key={idx} className="mb-2">
                   {out.output_type === "stream" && (
@@ -678,8 +842,7 @@ export function SessionDetailPage() {
                   {out.output_type === "error" && (
                     <pre className="text-rose-400 whitespace-pre-wrap">
                       {out.ename}: {out.evalue}
-                      {"\n"}
-                      {(out.traceback || []).join("\n")}
+                      {out.traceback?.length ? "\n" + out.traceback.join("\n") : ""}
                     </pre>
                   )}
                   {(out.output_type === "execute_result" || out.output_type === "display_data") && (
@@ -704,129 +867,7 @@ export function SessionDetailPage() {
       )}
 
       {/* TAB 4: REMOTE FILES */}
-      {tab === "files" && (
-        <Card className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  const parts = filePath.split("/").filter(Boolean);
-                  parts.pop();
-                  setFilePath(parts.join("/") || "content");
-                }}
-              >
-                上级目录
-              </Button>
-              <span className="rounded bg-slate-900 px-2.5 py-1 font-mono text-indigo-300">/{filePath}</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                value={newFolder}
-                onChange={(e) => setNewFolder(e.target.value)}
-                placeholder="新文件夹名"
-                className="w-32 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={async () => {
-                  if (!newFolder.trim()) return;
-                  await apiFetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/files/mkdir`, {
-                    method: "POST",
-                    body: JSON.stringify({ dir_path: filePath, folder_name: newFolder }),
-                  });
-                  setNewFolder("");
-                  refetchFiles();
-                }}
-              >
-                <FolderPlus className="h-3.5 w-3.5" /> 新建
-              </Button>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500">
-                <Upload className="h-3.5 w-3.5" /> 上传文件
-                <input type="file" className="hidden" onChange={(e) => handleUpload(e.target.files)} />
-              </label>
-              <Button size="sm" variant="ghost" onClick={() => refetchFiles()}>
-                <RefreshCw className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="p-2">名称</th>
-                  <th className="p-2">大小</th>
-                  <th className="p-2 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {(filesData?.items || []).map((f) => (
-                  <tr key={f.path} className="hover:bg-slate-800/40">
-                    <td className="p-2">
-                      {f.type === "directory" ? (
-                        <button
-                          onClick={() => setFilePath(f.path)}
-                          className="flex items-center gap-1.5 font-medium text-sky-400 hover:underline cursor-pointer"
-                        >
-                          <Folder className="h-4 w-4" /> {f.name}/
-                        </button>
-                      ) : (
-                        <button
-                          onClick={async () => {
-                            const data = await apiFetch(
-                              `/api/v1/sessions/${encodeURIComponent(endpoint)}/files/preview?path=${encodeURIComponent(f.path)}`
-                            );
-                            setPreviewFile(data);
-                          }}
-                          className="flex items-center gap-1.5 text-slate-200 hover:text-indigo-400 cursor-pointer"
-                        >
-                          <FileText className="h-4 w-4 text-slate-400" /> {f.name}
-                        </button>
-                      )}
-                    </td>
-                    <td className="p-2 text-slate-400">{f.type === "directory" ? "-" : formatBytes(f.size)}</td>
-                    <td className="p-2 text-right">
-                      <div className="inline-flex gap-1">
-                        {f.type === "file" && (
-                          <>
-                            <Button size="sm" variant="ghost" onClick={() => pinLog(f.path)} title="钉选到实时日志">
-                              <Pin className="h-3.5 w-3.5 text-amber-400" />
-                            </Button>
-                            <a
-                              href={`/api/v1/sessions/${encodeURIComponent(endpoint)}/files/download?path=${encodeURIComponent(f.path)}`}
-                            >
-                              <Button size="sm" variant="ghost" title="下载">
-                                <Download className="h-3.5 w-3.5" />
-                              </Button>
-                            </a>
-                          </>
-                        )}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={async () => {
-                            if (!window.confirm(`确认删除 /${f.path}？`)) return;
-                            await apiFetch(
-                              `/api/v1/sessions/${encodeURIComponent(endpoint)}/files?path=${encodeURIComponent(f.path)}`,
-                              { method: "DELETE" }
-                            );
-                            refetchFiles();
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
+      {tab === "files" && <RemoteFilesView endpoint={endpoint} onPinLog={pinLog} />}
 
       {/* TAB 5: LIVE LOGS + LOSS CHART */}
       {tab === "logs" && (
@@ -991,127 +1032,36 @@ export function SessionDetailPage() {
       )}
 
       {/* TAB 7: PORT FORWARDS */}
-      {tab === "forwards" && (
-        <div className="space-y-4">
-          <Card>
-            <div className="flex flex-wrap items-end gap-3 text-xs">
-              <div>
-                <label className="mb-1 block text-slate-400">Colab VM 端口（禁止 8080）</label>
-                <input
-                  type="number"
-                  value={fwdPort}
-                  onChange={(e) => setFwdPort(Number(e.target.value))}
-                  className="w-36 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-400">域名路径名（可选，/p/路径名/）</label>
-                <input
-                  value={fwdSlug}
-                  onChange={(e) => setFwdSlug(e.target.value)}
-                  placeholder="如 gradio / vllm"
-                  className="w-40 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-400">名称</label>
-                <input
-                  value={fwdLabel}
-                  onChange={(e) => setFwdLabel(e.target.value)}
-                  className="w-36 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-400">协议</label>
-                <select
-                  value={fwdProto}
-                  onChange={(e) => setFwdProto(e.target.value as any)}
-                  className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
-                >
-                  <option value="http">HTTP / WS（生成域名路径代理）</option>
-                  <option value="tcp">仅 VPS 本地 TCP</option>
-                </select>
-              </div>
-              <Button
-                size="sm"
-                onClick={async () => {
-                  await apiFetch("/api/v1/forwards", {
-                    method: "POST",
-                    body: JSON.stringify({
-                      endpoint,
-                      remote_port: fwdPort,
-                      slug: fwdSlug.trim() || null,
-                      label: fwdLabel,
-                      protocol: fwdProto,
-                    }),
-                  });
-                  setFwdSlug("");
-                  refetchForwards();
-                }}
-              >
-                创建转发
-              </Button>
-            </div>
-          </Card>
+      {tab === "forwards" && <PortForwardsPanel fixedEndpoint={endpoint} />}
 
-          <div className="grid gap-3 md:grid-cols-2">
-            {forwards.map((f) => (
-              <Card key={f.id} className="flex items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
-                  <div className="font-semibold">
-                    {f.label} <Badge tone={statusTone(f.status)}>{f.status}</Badge>
-                  </div>
-                  <div className="mt-1 font-mono text-slate-400">
-                    VPS {f.local_host}:{f.local_port} → VM :{f.remote_port}
-                  </div>
-                  {f.subdomain_url && (
-                    <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-400" title={f.subdomain_url}>
-                      {f.subdomain_url}
-                    </div>
-                  )}
-                </div>
-                <div className="flex shrink-0 gap-1.5">
-                  {f.subdomain_url && (
-                    <a href={f.subdomain_url} target="_blank" rel="noreferrer">
-                      <Button size="sm">
-                        <ExternalLink className="h-3.5 w-3.5" /> 子域名打开
-                      </Button>
-                    </a>
-                  )}
-                  {f.proxy_url && (
-                    <a href={f.proxy_url} target="_blank" rel="noreferrer">
-                      <Button size="sm" variant={f.subdomain_url ? "secondary" : "primary"}>
-                        <ExternalLink className="h-3.5 w-3.5" /> {f.subdomain_url ? "子路径" : "打开代理页"}
-                      </Button>
-                    </a>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    onClick={async () => {
-                      await apiFetch(`/api/v1/forwards/${f.id}`, { method: "DELETE" });
-                      refetchForwards();
-                    }}
-                  >
-                    关闭
-                  </Button>
-                </div>
-              </Card>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* File Preview Modal */}
+      {/* Save Online Exec Snippet as Local Template Modal */}
       <Modal
-        open={!!previewFile}
-        title={`文件预览 · /${previewFile?.path || ""}`}
-        onClose={() => setPreviewFile(null)}
-        maxWidth="max-w-3xl"
+        open={saveTplModal}
+        title="保存当前代码到本地模板库"
+        onClose={() => setSaveTplModal(false)}
+        maxWidth="max-w-md"
       >
-        <pre className="max-h-[65vh] overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-200 whitespace-pre-wrap">
-          {previewFile?.content}
-        </pre>
+        <form onSubmit={saveCurrentCodeAsTemplate} className="space-y-3 text-xs">
+          <div>
+            <label className="mb-1 block text-slate-400">模板名称（类型：{execKind}）</label>
+            <input
+              value={saveTplName}
+              onChange={(e) => setSaveTplName(e.target.value)}
+              autoFocus
+              required
+              placeholder="例如：GPU 环境检查"
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="secondary" onClick={() => setSaveTplModal(false)}>
+              取消
+            </Button>
+            <Button type="submit" size="sm" disabled={saveTplSaving || !saveTplName.trim()}>
+              {saveTplSaving ? "保存中..." : "保存模板"}
+            </Button>
+          </div>
+        </form>
       </Modal>
 
       {/* DriveMount Interactive Modal */}

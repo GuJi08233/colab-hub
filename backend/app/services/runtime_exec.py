@@ -20,8 +20,142 @@ from app.config import settings
 from app.models import GoogleAccount, SessionMeta, utcnow
 from app.services.colab_manager import colab_manager
 from app.services.demo_backend import demo_store
+from app.services.ssh_mux import ssh_mux
 
 logger = logging.getLogger("colab-hub.runtime")
+
+_JKC_PATCHED = False
+
+
+def _patch_jupyter_kernel_client() -> None:
+    """Work around bugs in googlecolab/jupyter-kernel-client 0.8.0:
+
+    1. `_on_message` eagerly formats `{msg_id}` / `{msg_type}` from top-level keys,
+       raising `KeyError: 'msg_id'` on Jupyter DEFAULT-protocol frames where those
+       fields live inside `header` (silently swallowed by websocket-client, hanging exec).
+    2. `start_channels` ignores `extra_params` (such as `colab-runtime-proxy-token`)
+       and does not fail fast when the WebSocket handshake times out.
+    """
+    global _JKC_PATCHED
+    if _JKC_PATCHED:
+        return
+    try:
+        from urllib.parse import urlencode
+
+        from jupyter_kernel_client.utils import (
+            deserialize_msg_from_ws_default,
+            deserialize_msg_from_ws_v1,
+        )
+        from jupyter_kernel_client.wsclient import JupyterSubprotocol, KernelWebSocketClient
+
+        orig_init = KernelWebSocketClient.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            extra_params = kwargs.pop("extra_params", None)
+            session_override = kwargs.pop("session", None)
+            orig_init(self, *args, **kwargs)
+            self._colab_extra_params = dict(extra_params) if isinstance(extra_params, dict) else {}
+            if session_override and getattr(self, "session", None) is not None:
+                try:
+                    self.session.session = session_override
+                except Exception:
+                    pass
+
+        def _patched_on_message(self, _s, message):
+            if self._subprotocol == JupyterSubprotocol.DEFAULT:
+                deserialize_msg = deserialize_msg_from_ws_default(message)
+                channel = deserialize_msg.get("channel", "iopub")
+                header = deserialize_msg.get("header") or {}
+                if isinstance(header, dict):
+                    deserialize_msg.setdefault("msg_id", header.get("msg_id"))
+                    deserialize_msg.setdefault("msg_type", header.get("msg_type"))
+            elif self._subprotocol == JupyterSubprotocol.V1:
+                channel, msg_list = deserialize_msg_from_ws_v1(message)
+                deserialize_msg = self.session.deserialize(msg_list)
+            else:
+                raise ValueError("unsupported protocol.")
+
+            self.log.debug(
+                "Received message on channel: %s, msg_id: %s, msg_type: %s",
+                channel,
+                deserialize_msg.get("msg_id"),
+                deserialize_msg.get("msg_type"),
+            )
+            q = getattr(self, f"_{channel}_msg_queue", None)
+            if q is not None:
+                q.put_nowait(deserialize_msg)
+            self._message_received.set()
+
+        orig_start_channels = KernelWebSocketClient.start_channels
+
+        def _patched_start_channels(self, *args, **kwargs):
+            extra = getattr(self, "_colab_extra_params", None) or {}
+            orig_endpoint = self.kernel_ws_endpoint
+            # Preserve extra query params if wsclient builds `?session_id=...`
+            if extra and "colab-runtime-proxy-token" in extra:
+                import websocket as _ws_mod
+                from threading import Thread as _Thread
+
+                url = orig_endpoint
+                params = {"session_id": self.session.session}
+                if self.token is not None:
+                    params["token"] = self.token
+                params.update(extra)
+                url += "?" + urlencode(params)
+                subprotocols = (
+                    ["v1.kernel.websocket.jupyter.org"]
+                    if self._subprotocol == JupyterSubprotocol.V1
+                    else []
+                )
+                self.kernel_socket = _ws_mod.WebSocketApp(
+                    url,
+                    header=self._headers,
+                    subprotocols=subprotocols,
+                    on_close=self._on_close,
+                    on_open=self._on_open,
+                    on_message=self._on_message,
+                )
+                self.connection_thread = _Thread(target=self._run_websocket, daemon=True)
+                self.connection_thread.start()
+                ready = self.connection_ready.wait(timeout=self.timeout)
+                if not ready:
+                    self.stop_channels()
+                    raise RuntimeError(
+                        f"Timed out connecting to Colab Jupyter kernel WebSocket ({self.timeout}s)"
+                    )
+                shell = kwargs.get("shell", args[0] if len(args) > 0 else True)
+                iopub = kwargs.get("iopub", args[1] if len(args) > 1 else True)
+                stdin = kwargs.get("stdin", args[2] if len(args) > 2 else True)
+                hb = kwargs.get("hb", args[3] if len(args) > 3 else True)
+                control = kwargs.get("control", args[4] if len(args) > 4 else True)
+                if iopub:
+                    self.iopub_channel.start()
+                if shell:
+                    self.shell_channel.start()
+                if stdin:
+                    self.stdin_channel.start()
+                    self.allow_stdin = True
+                else:
+                    self.allow_stdin = False
+                if hb:
+                    self.hb_channel.start()
+                if control:
+                    self.control_channel.start()
+                return
+            orig_start_channels(self, *args, **kwargs)
+            if not self.connection_ready.is_set():
+                self.stop_channels()
+                raise RuntimeError("Failed to establish Jupyter kernel WebSocket connection")
+
+        KernelWebSocketClient.__init__ = _patched_init  # type: ignore[method-assign]
+        KernelWebSocketClient._on_message = _patched_on_message  # type: ignore[method-assign]
+        KernelWebSocketClient.start_channels = _patched_start_channels  # type: ignore[method-assign]
+        _JKC_PATCHED = True
+    except Exception as exc:
+        logger.warning("Failed to apply jupyter_kernel_client compatibility patch: %s", exc)
+
+
+_patch_jupyter_kernel_client()
 
 # Stdlib-only detached VM watchdog (calls $TBE_RUNTIME_ADDR/unassign even if VPS disconnects)
 VM_WATCHDOG_SCRIPT = r'''
@@ -143,6 +277,7 @@ class RuntimeExecutor:
         timeout: float | None = 120.0,
         output_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
     ) -> list[dict[str, Any]]:
+        raw_code = code
         if kind == "shell":
             b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
             code = (
@@ -165,11 +300,10 @@ class RuntimeExecutor:
                 raise ValueError(f"Active session {endpoint} not found")
 
             if settings.demo_mode:
-                outputs = demo_store.execute_code(endpoint, code)
+                outputs = demo_store.execute_code(endpoint, raw_code if kind == "shell" else code)
                 if output_queue is not None:
                     for item in outputs:
                         await output_queue.put(item)
-                    await output_queue.put(None)
                 meta.last_activity_at = utcnow()
                 await db.commit()
                 return outputs
@@ -178,15 +312,15 @@ class RuntimeExecutor:
             loop = asyncio.get_running_loop()
             captured_ids: dict[str, str] = {}
 
-            def _run_sync() -> list[dict[str, Any]]:
+            def _run_sync(kid: str | None, sid: str | None) -> list[dict[str, Any]]:
                 rt = ColabRuntime(
                     url,
                     token,
                     session_name=meta.alias or endpoint,
-                    kernel_id=meta.kernel_id,
-                    session_id=meta.session_id,
-                    on_kernel_started=lambda kid: captured_ids.__setitem__("kernel_id", kid),
-                    on_session_started=lambda sid: captured_ids.__setitem__("session_id", sid),
+                    kernel_id=kid,
+                    session_id=sid,
+                    on_kernel_started=lambda k: captured_ids.__setitem__("kernel_id", k),
+                    on_session_started=lambda s: captured_ids.__setitem__("session_id", s),
                 )
 
                 def _hook(item: dict[str, Any]) -> None:
@@ -207,10 +341,35 @@ class RuntimeExecutor:
                         pass
 
             try:
-                outputs = await asyncio.to_thread(_run_sync)
-            finally:
-                if output_queue is not None:
-                    await output_queue.put(None)
+                outputs = await asyncio.to_thread(_run_sync, meta.kernel_id, meta.session_id)
+            except Exception as first_exc:
+                # If a stale saved kernel_id/session_id caused the failure, retry once with a fresh kernel
+                if meta.kernel_id or meta.session_id:
+                    logger.warning(
+                        "Kernel exec failed on %s with cached kernel_id=%s (%s); retrying fresh kernel",
+                        endpoint,
+                        meta.kernel_id,
+                        first_exc,
+                    )
+                    captured_ids.clear()
+                    meta.kernel_id = None
+                    meta.session_id = None
+                    try:
+                        outputs = await asyncio.to_thread(_run_sync, None, None)
+                    except Exception as second_exc:
+                        if kind == "shell":
+                            outputs = await self._fallback_shell_via_ssh(
+                                db, endpoint, raw_code, timeout=timeout, output_queue=output_queue
+                            )
+                        else:
+                            raise second_exc from first_exc
+                elif kind == "shell":
+                    logger.warning("Kernel shell exec failed on %s (%s); falling back to SSH", endpoint, first_exc)
+                    outputs = await self._fallback_shell_via_ssh(
+                        db, endpoint, raw_code, timeout=timeout, output_queue=output_queue
+                    )
+                else:
+                    raise
 
             if captured_ids.get("kernel_id"):
                 meta.kernel_id = captured_ids["kernel_id"]
@@ -219,6 +378,41 @@ class RuntimeExecutor:
             meta.last_activity_at = utcnow()
             await db.commit()
             return outputs
+
+    async def _fallback_shell_via_ssh(
+        self,
+        db: AsyncSession,
+        endpoint: str,
+        shell_code: str,
+        *,
+        timeout: float | None = 120.0,
+        output_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
+    ) -> list[dict[str, Any]]:
+        b64 = base64.b64encode(shell_code.encode("utf-8")).decode("ascii")
+        cmd = f"cd /content 2>/dev/null; echo {b64} | base64 -d | /bin/bash -l"
+        rc, out, err = await ssh_mux.run_command(db, endpoint, cmd, timeout=timeout or 300.0)
+        outputs: list[dict[str, Any]] = []
+        if out:
+            item = {"output_type": "stream", "name": "stdout", "text": out}
+            outputs.append(item)
+            if output_queue is not None:
+                await output_queue.put(item)
+        if err:
+            item = {"output_type": "stream", "name": "stderr", "text": err}
+            outputs.append(item)
+            if output_queue is not None:
+                await output_queue.put(item)
+        if rc != 0:
+            err_item = {
+                "output_type": "error",
+                "ename": "ShellExitError",
+                "evalue": f"Shell command exited with code {rc}",
+                "traceback": [],
+            }
+            outputs.append(err_item)
+            if output_queue is not None:
+                await output_queue.put(err_item)
+        return outputs
 
     async def arm_vm_watchdog(
         self,

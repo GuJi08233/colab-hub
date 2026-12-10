@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_session_factory
-from app.models import JobRun, SessionMeta, utcnow
+from app.models import CodeTemplate, JobRun, SessionMeta, utcnow
 from app.services.colab_manager import colab_manager
 from app.services.demo_backend import demo_store
 from app.services.log_parser import parse_log_analysis
@@ -168,6 +168,29 @@ def detect_file_kind(filename: str) -> str:
     return "text"
 
 
+def build_notebook_json(cells: list[dict[str, Any]]) -> str:
+    """Build a valid nbformat v4 .ipynb JSON string from a list of {cell_type, source} dicts."""
+    nb = nbformat.v4.new_notebook()
+    nb.metadata["kernelspec"] = {
+        "display_name": "Python 3",
+        "language": "python",
+        "name": "python3",
+    }
+    nb.metadata["language_info"] = {"name": "python"}
+    nb_cells = []
+    for item in cells:
+        ctype = str(item.get("cell_type") or "code").strip().lower()
+        src = str(item.get("source") or "")
+        if ctype == "markdown":
+            nb_cells.append(nbformat.v4.new_markdown_cell(src))
+        else:
+            nb_cells.append(nbformat.v4.new_code_cell(src))
+    if not nb_cells:
+        nb_cells.append(nbformat.v4.new_code_cell(""))
+    nb.cells = nb_cells
+    return nbformat.writes(nb)
+
+
 def extract_notebook_preview(raw_text: str) -> dict[str, Any]:
     nb = nbformat.reads(raw_text, as_version=4)
     cells = []
@@ -314,7 +337,30 @@ async def fetch_source_preview(
     source_ref: str,
     endpoint: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch & preview a notebook, python script, shell script, or requirements file on demand."""
+    """Fetch & preview a local template, notebook, python script, shell script, or requirements file."""
+    if source_type == "local_template":
+        tpl = await db.get(CodeTemplate, source_ref)
+        if tpl is None:
+            raise FileNotFoundError(f"Local template '{source_ref}' not found")
+        text = tpl.content or ""
+        kind = tpl.kind if tpl.kind in ("notebook", "python", "shell") else detect_file_kind(tpl.filename)
+        result: dict[str, Any] = {
+            "source_type": "local_template",
+            "source_ref": tpl.id,
+            "template_id": tpl.id,
+            "name": tpl.name,
+            "description": tpl.description,
+            "filename": tpl.filename,
+            "kind": kind,
+            "size": len(text.encode("utf-8")),
+            "content": text,
+            "default_parameters": tpl.default_parameters or {},
+            "setup_script_ref": tpl.setup_script_ref,
+        }
+        if kind == "notebook":
+            result["notebook"] = extract_notebook_preview(text)
+        return result
+
     if source_type == "drive_mount":
         if not endpoint:
             raise ValueError("endpoint is required to preview a mounted Google Drive file")

@@ -29,7 +29,7 @@ router = APIRouter(tags=["sources-jobs-watchdog"])
 
 
 class PreviewSourceRequest(BaseModel):
-    source_type: Literal["github", "drive_url", "drive_mount"] = "github"
+    source_type: Literal["local_template", "github", "drive_url", "drive_mount"] = "github"
     source_ref: str = Field(..., min_length=1)
     endpoint: str | None = None
 
@@ -45,12 +45,12 @@ class NewSessionConfig(BaseModel):
 
 
 class RunReuseJobRequest(BaseModel):
-    source_type: Literal["github", "drive_url", "drive_mount"]
+    source_type: Literal["local_template", "github", "drive_url", "drive_mount"]
     source_ref: str = Field(..., min_length=1)
     source_endpoint: str | None = None
     target_endpoint: str | None = None
     create_session: NewSessionConfig | None = None
-    setup_script_type: Literal["github", "drive_url", "drive_mount"] | None = None
+    setup_script_type: Literal["local_template", "github", "drive_url", "drive_mount"] | None = None
     setup_script_ref: str | None = None
     parameters: dict[str, Any] = Field(default_factory=dict)
 

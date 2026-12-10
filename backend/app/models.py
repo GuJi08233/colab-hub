@@ -178,6 +178,10 @@ class PortForward(Base):
     local_host: Mapped[str] = mapped_column(String(64), nullable=False, default="127.0.0.1")
     local_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
     protocol: Mapped[str] = mapped_column(String(16), nullable=False, default="http")  # http | tcp
+    access_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="panel")  # panel | public | header_token
+    auth_header_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    auth_token_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    encrypted_auth_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by_user_id: Mapped[str | None] = mapped_column(
@@ -264,6 +268,26 @@ class AuditLog(Base):
     client_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="success")
     details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class CodeTemplate(Base):
+    __tablename__ = "code_templates"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, default="python")  # notebook | python | shell
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, default="script.py")
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    setup_script_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    default_parameters: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    source_origin: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")  # manual | mcp | imported | upload
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class SystemSetting(Base):

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import secrets
+import shlex
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -15,11 +18,91 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models import PortForward, SessionMeta
+from app.security import decrypt_secret, encrypt_secret
 from app.services.colab_manager import colab_manager
 
 logger = logging.getLogger("colab-hub.ssh")
 
 RESERVED_VM_PORT = 8080
+_TMUX_SESSION_INVALID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_HTTP_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+def normalize_forward_access(
+    access_mode: str = "panel",
+    auth_header_name: str | None = None,
+    auth_token_prefix: str | None = None,
+    auth_token: str | None = None,
+    existing_token: str | None = None,
+    regenerate_token: bool = False,
+) -> tuple[str, str | None, str | None, str | None]:
+    """Validate and normalize port-forward access control fields."""
+    mode = (access_mode or "panel").strip().lower()
+    if mode not in ("panel", "public", "header_token"):
+        raise ValueError("access_mode must be one of 'panel', 'public', 'header_token'")
+    if mode != "header_token":
+        return mode, None, None, None
+
+    header = (auth_header_name or "X-API-Key").strip()
+    if not header or len(header) > 64 or not _HTTP_HEADER_NAME_RE.fullmatch(header):
+        raise ValueError("auth_header_name must contain only letters, digits, and hyphens (e.g. X-API-Key or Authorization)")
+
+    prefix = auth_token_prefix
+    if prefix is None:
+        prefix = "Bearer " if header.lower() == "authorization" else ""
+    else:
+        prefix = prefix[:32]
+
+    token = (auth_token or "").strip()
+    if regenerate_token or (not token and not existing_token):
+        token = f"cf_{secrets.token_urlsafe(24)}"
+    elif not token:
+        token = existing_token or f"cf_{secrets.token_urlsafe(24)}"
+    return mode, header, prefix, token
+
+
+def sanitize_tmux_session(name: str | None) -> str:
+    """Normalize a tmux session name to a safe identifier."""
+    cleaned = _TMUX_SESSION_INVALID_RE.sub("-", (name or "").strip())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    return (cleaned[:32] or "colabhub")
+
+
+def build_pty_command(
+    *,
+    cols: int = 120,
+    rows: int = 32,
+    use_tmux: bool = True,
+    tmux_session: str = "colabhub",
+    tmux_mouse: bool = True,
+) -> str:
+    """Build remote shell command for SSH PTY with optional tmux scroll/clipboard config."""
+    safe_cols = max(20, min(500, int(cols)))
+    safe_rows = max(8, min(200, int(rows)))
+    env_prefix = 'cd /content 2>/dev/null; export COLORTERM=truecolor; export LANG="${LANG:-C.UTF-8}"; '
+    if not use_tmux:
+        return f"{env_prefix}exec ${{SHELL:-/bin/bash}} -l"
+
+    sess = shlex.quote(sanitize_tmux_session(tmux_session))
+    mouse_val = "on" if tmux_mouse else "off"
+    return (
+        f"{env_prefix}"
+        "if command -v tmux >/dev/null 2>&1; then "
+        f"if ! tmux has-session -t {sess} 2>/dev/null; then "
+        f"tmux set-option -g history-limit 20000 \\; new-session -d -s {sess} -x {safe_cols} -y {safe_rows} 2>/dev/null "
+        f"|| tmux new-session -d -s {sess}; "
+        "fi; "
+        f"tmux set-option -t {sess} mouse {mouse_val} 2>/dev/null || true; "
+        f"tmux set-option -t {sess} history-limit 20000 2>/dev/null || true; "
+        f"tmux set-option -t {sess} window-size latest 2>/dev/null || true; "
+        "tmux set-option -g set-clipboard on 2>/dev/null || true; "
+        "tmux set-option -g allow-passthrough on 2>/dev/null || true; "
+        "tmux set-option -s escape-time 10 2>/dev/null || true; "
+        "tmux set-option -as terminal-features ',xterm*:clipboard' 2>/dev/null || true; "
+        f"tmux set-window-option -t {sess} aggressive-resize on 2>/dev/null || true; "
+        f"exec tmux attach-session -t {sess}; "
+        "else exec ${SHELL:-/bin/bash} -l; fi"
+    )
 
 
 @dataclass
@@ -31,6 +114,10 @@ class ActiveForwardHandle:
     local_host: str
     local_port: int
     listener: Any  # asyncssh.SSHListener or asyncio.Server (demo)
+    access_mode: str = "panel"
+    auth_header_name: str | None = None
+    auth_token_prefix: str | None = None
+    auth_token: str | None = None
 
 
 @dataclass
@@ -43,7 +130,11 @@ class ManagedSSHConnection:
 
     def is_alive(self) -> bool:
         try:
-            return not self.conn.is_closed()
+            if self.conn.is_closed():
+                return False
+            if self.bridge_tasks and any(t.done() for t in self.bridge_tasks):
+                return False
+            return True
         except Exception:
             return False
 
@@ -198,9 +289,67 @@ class SSHMuxManager:
             ws=ws,
         )
 
-    async def run_command(self, db: AsyncSession, endpoint: str, command: str, timeout: float = 20.0) -> tuple[int, str, str]:
+    async def _rebind_forwards_for_endpoint(
+        self, endpoint: str, conn: asyncssh.SSHClientConnection
+    ) -> None:
+        """Re-attach active port forwards onto a newly recycled SSH connection."""
+        handles = [h for h in self._forwards.values() if h.endpoint == endpoint]
+        for h in handles:
+            try:
+                h.listener.close()
+            except Exception:
+                pass
+            try:
+                listener = await conn.forward_local_port(
+                    h.local_host, h.local_port, "127.0.0.1", h.remote_port
+                )
+            except OSError:
+                # If the previous local_port is momentarily unavailable, bind an ephemeral port
+                listener = await conn.forward_local_port(
+                    h.local_host, 0, "127.0.0.1", h.remote_port
+                )
+            h.listener = listener
+            h.local_port = listener.get_port()
+
+    async def recycle_connection(
+        self, db: AsyncSession, endpoint: str
+    ) -> asyncssh.SSHClientConnection:
+        """Force-close a stale/exhausted SSH connection and reconnect, re-binding active port forwards."""
+        async with self._lock_for(endpoint):
+            # Close old forward listeners first so their local ports can be rebound cleanly
+            handles = [h for h in self._forwards.values() if h.endpoint == endpoint]
+            for h in handles:
+                try:
+                    h.listener.close()
+                except Exception:
+                    pass
+
+            existing = self._conns.pop(endpoint, None)
+            if existing is not None:
+                await existing.close()
+
+            res = await db.execute(select(SessionMeta).where(SessionMeta.endpoint == endpoint))
+            meta = res.scalar_one_or_none()
+            if meta is None:
+                raise ValueError(f"Session {endpoint} not found")
+
+            url, token = await colab_manager.ensure_fresh_proxy(db, meta)
+            managed = await self._connect_ws_ssh(endpoint, url, token)
+            self._conns[endpoint] = managed
+            if handles:
+                await self._rebind_forwards_for_endpoint(endpoint, managed.conn)
+            return managed.conn
+
+    async def run_command(
+        self, db: AsyncSession, endpoint: str, command: str, timeout: float = 20.0
+    ) -> tuple[int, str, str]:
         conn = await self.get_connection(db, endpoint)
-        res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
+        try:
+            res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
+        except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
+            logger.warning("SSH run_command failed on %s (%s); recycling connection once", endpoint, exc)
+            conn = await self.recycle_connection(db, endpoint)
+            res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
         return int(res.exit_status or 0), str(res.stdout or ""), str(res.stderr or "")
 
     async def open_pty(
@@ -211,27 +360,77 @@ class SSHMuxManager:
         cols: int = 120,
         rows: int = 32,
         use_tmux: bool = True,
+        tmux_session: str = "colabhub",
+        tmux_mouse: bool = True,
     ) -> asyncssh.SSHClientProcess:
-        conn = await self.get_connection(db, endpoint)
-        if use_tmux:
-            cmd = (
-                "cd /content 2>/dev/null; "
-                "if command -v tmux >/dev/null 2>&1; then "
-                "exec tmux new-session -A -s colabhub; "
-                "else exec ${SHELL:-/bin/bash} -l; fi"
-            )
-        else:
-            cmd = "cd /content 2>/dev/null; exec ${SHELL:-/bin/bash} -l"
-        return await conn.create_process(
-            cmd,
-            term_type="xterm-256color",
-            term_size=(cols, rows),
-            encoding=None,  # raw bytes for xterm.js
+        cmd = build_pty_command(
+            cols=cols,
+            rows=rows,
+            use_tmux=use_tmux,
+            tmux_session=tmux_session,
+            tmux_mouse=tmux_mouse,
         )
+        conn = await self.get_connection(db, endpoint)
+        try:
+            return await conn.create_process(
+                cmd,
+                term_type="xterm-256color",
+                term_size=(cols, rows),
+                stderr=asyncssh.STDOUT,
+                encoding=None,  # raw bytes for xterm.js
+            )
+        except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
+            logger.warning("SSH open_pty failed on %s (%s); recycling connection once", endpoint, exc)
+            conn = await self.recycle_connection(db, endpoint)
+            return await conn.create_process(
+                cmd,
+                term_type="xterm-256color",
+                term_size=(cols, rows),
+                stderr=asyncssh.STDOUT,
+                encoding=None,  # raw bytes for xterm.js
+            )
+
+    async def set_tmux_mouse(
+        self, db: AsyncSession, endpoint: str, session_name: str, enabled: bool
+    ) -> bool:
+        """Toggle tmux mouse mode live on an active session without reconnecting."""
+        sess = shlex.quote(sanitize_tmux_session(session_name))
+        val = "on" if enabled else "off"
+        try:
+            code, _, _ = await self.run_command(
+                db,
+                endpoint,
+                f"command -v tmux >/dev/null 2>&1 && tmux set-option -t {sess} mouse {val}",
+                timeout=5.0,
+            )
+            return code == 0
+        except Exception:
+            return False
+
+    async def clear_tmux_history(
+        self, db: AsyncSession, endpoint: str, session_name: str
+    ) -> bool:
+        """Clear scrollback history of a tmux session."""
+        sess = shlex.quote(sanitize_tmux_session(session_name))
+        try:
+            code, _, _ = await self.run_command(
+                db,
+                endpoint,
+                f"command -v tmux >/dev/null 2>&1 && tmux clear-history -t {sess}",
+                timeout=5.0,
+            )
+            return code == 0
+        except Exception:
+            return False
 
     async def open_sftp(self, db: AsyncSession, endpoint: str) -> asyncssh.SFTPClient:
         conn = await self.get_connection(db, endpoint)
-        return await conn.start_sftp_client()
+        try:
+            return await conn.start_sftp_client()
+        except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
+            logger.warning("SSH open_sftp failed on %s (%s); recycling connection once", endpoint, exc)
+            conn = await self.recycle_connection(db, endpoint)
+            return await conn.start_sftp_client()
 
     async def start_port_forward(
         self,
@@ -244,12 +443,23 @@ class SSHMuxManager:
         local_host: str = "127.0.0.1",
         local_port: int = 0,
         protocol: str = "http",
+        access_mode: str = "panel",
+        auth_header_name: str | None = None,
+        auth_token_prefix: str | None = None,
+        auth_token: str | None = None,
         user_id: str | None = None,
     ) -> PortForward:
         if remote_port == RESERVED_VM_PORT:
             raise ValueError("VM port 8080 is reserved by Colab.")
         if not (1 <= remote_port <= 65535):
             raise ValueError("remote_port must be between 1 and 65535")
+
+        norm_mode, norm_header, norm_prefix, norm_token = normalize_forward_access(
+            access_mode=access_mode,
+            auth_header_name=auth_header_name,
+            auth_token_prefix=auth_token_prefix,
+            auth_token=auth_token,
+        )
 
         clean_slug = (slug or "").strip().lower() or None
         if clean_slug:
@@ -272,6 +482,10 @@ class SSHMuxManager:
             local_host=local_host,
             local_port=local_port or None,
             protocol=protocol,
+            access_mode=norm_mode,
+            auth_header_name=norm_header,
+            auth_token_prefix=norm_prefix,
+            encrypted_auth_token=encrypt_secret(norm_token) if norm_token else None,
             status="active",
             created_by_user_id=user_id,
         )
@@ -314,10 +528,23 @@ class SSHMuxManager:
                 local_host=local_host,
                 local_port=bound_port,
                 listener=srv,
+                access_mode=norm_mode,
+                auth_header_name=norm_header,
+                auth_token_prefix=norm_prefix,
+                auth_token=norm_token,
             )
         else:
             conn = await self.get_connection(db, endpoint)
-            listener = await conn.forward_local_port(local_host, local_port or 0, "127.0.0.1", remote_port)
+            try:
+                listener = await conn.forward_local_port(
+                    local_host, local_port or 0, "127.0.0.1", remote_port
+                )
+            except (asyncssh.ChannelOpenError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
+                logger.warning("SSH forward_local_port failed on %s (%s); recycling connection once", endpoint, exc)
+                conn = await self.recycle_connection(db, endpoint)
+                listener = await conn.forward_local_port(
+                    local_host, local_port or 0, "127.0.0.1", remote_port
+                )
             bound_port = listener.get_port()
             pf.local_port = bound_port
             self._forwards[pf.id] = ActiveForwardHandle(
@@ -328,7 +555,65 @@ class SSHMuxManager:
                 local_host=local_host,
                 local_port=bound_port,
                 listener=listener,
+                access_mode=norm_mode,
+                auth_header_name=norm_header,
+                auth_token_prefix=norm_prefix,
+                auth_token=norm_token,
             )
+
+        await db.commit()
+        await db.refresh(pf)
+        return pf
+
+    async def update_port_forward(
+        self,
+        db: AsyncSession,
+        forward_id: str,
+        *,
+        label: str | None = None,
+        access_mode: str | None = None,
+        auth_header_name: str | None = None,
+        auth_token_prefix: str | None = None,
+        auth_token: str | None = None,
+        regenerate_token: bool = False,
+    ) -> PortForward | None:
+        pf = await db.get(PortForward, forward_id)
+        if pf is None:
+            return None
+
+        if label is not None:
+            pf.label = label.strip() or pf.label
+
+        existing_token: str | None = None
+        if pf.encrypted_auth_token:
+            try:
+                existing_token = decrypt_secret(pf.encrypted_auth_token)
+            except Exception:
+                existing_token = None
+
+        target_mode = access_mode if access_mode is not None else (pf.access_mode or "panel")
+        target_header = auth_header_name if auth_header_name is not None else pf.auth_header_name
+        target_prefix = auth_token_prefix if auth_token_prefix is not None else pf.auth_token_prefix
+        norm_mode, norm_header, norm_prefix, norm_token = normalize_forward_access(
+            access_mode=target_mode,
+            auth_header_name=target_header,
+            auth_token_prefix=target_prefix,
+            auth_token=auth_token,
+            existing_token=existing_token,
+            regenerate_token=regenerate_token,
+        )
+
+        pf.access_mode = norm_mode
+        pf.auth_header_name = norm_header
+        pf.auth_token_prefix = norm_prefix
+        pf.encrypted_auth_token = encrypt_secret(norm_token) if norm_token else None
+
+        handle = self._forwards.get(forward_id)
+        if handle is not None:
+            handle.access_mode = norm_mode
+            handle.auth_header_name = norm_header
+            handle.auth_token_prefix = norm_prefix
+            handle.auth_token = norm_token
 
         await db.commit()
         await db.refresh(pf)
