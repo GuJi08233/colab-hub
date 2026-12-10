@@ -2,6 +2,8 @@
 # 使用 --profile caddy 时由 docker-compose.yml 自动注入环境变量：
 #   COLAB_HUB_DOMAIN   = 你的域名（如 colab.example.com）
 #   COLAB_HUB_UPSTREAM = colab-hub:8000（宿主机直装 Caddy 时默认 127.0.0.1:8000）
+# 如需启用独立子域名端口代理（COLAB_HUB_PROXY_BASE_DOMAIN=colab.example.com）：
+#   添加 *.colab.example.com 站点块并配置 DNS-01 通配符证书（如 tls { dns cloudflare ... }）或 on_demand TLS，反代至同一 upstream。
 {$COLAB_HUB_DOMAIN:colab.example.com} {
     encode zstd gzip
 

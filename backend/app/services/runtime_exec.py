@@ -364,6 +364,14 @@ class RuntimeExecutor:
             raise ValueError("Drive mount task not found")
         if cancel:
             st.cancelled = True
+            if st.status not in ("completed", "failed"):
+                st.status = "failed"
+                st.consent_url = None
+                st.message = "用户取消了 Drive 挂载。"
+        elif st.status == "waiting_consent":
+            st.status = "mounting"
+            st.consent_url = None
+            st.message = "正在向 Colab 运行时传播 Drive 凭据..."
         st.confirm_event.set()
         return self.get_drivemount(mount_id) or {}
 
@@ -381,11 +389,15 @@ class RuntimeExecutor:
         if account is None:
             raise ValueError("Associated Google account not found")
 
+        account_email = account.email
+        kernel_id = meta.kernel_id
+        session_id = meta.session_id
+
         mount_id = uuid.uuid4().hex[:12]
         st = DriveMountState(
             mount_id=mount_id,
             endpoint=endpoint,
-            account_email=account.email,
+            account_email=account_email,
             mount_path=mount_path,
             status="starting",
             message="正在初始化 Google Drive 挂载...",
@@ -408,7 +420,9 @@ class RuntimeExecutor:
         _, auth_session, _ = await colab_manager.get_account_client(db, account)
 
         def _mount_worker() -> None:
-            rt = ColabRuntime(url, proxy_token, kernel_id=meta.kernel_id, session_id=meta.session_id)
+            if st.cancelled:
+                return
+            rt = ColabRuntime(url, proxy_token, kernel_id=kernel_id, session_id=session_id)
 
             def _parse_prop(resp_text: str) -> dict[str, Any]:
                 txt = resp_text
@@ -446,6 +460,11 @@ class RuntimeExecutor:
                     "record": "false",
                 }
                 try:
+                    if st.cancelled:
+                        st.status = "failed"
+                        st.consent_url = None
+                        st.message = "用户取消了 Drive 挂载。"
+                        return True
                     r_get = auth_session.get(prop_url, params=params, timeout=30)
                     r_get.raise_for_status()
                     xsrf = _parse_prop(r_get.text).get("token", "")
@@ -458,16 +477,35 @@ class RuntimeExecutor:
                         timeout=30,
                     )
                     dry_data = _parse_prop(r_dry.text)
-                    if not dry_data.get("success") and dry_data.get("unauthorized_redirect_uri"):
-                        st.status = "waiting_consent"
-                        st.consent_url = dry_data["unauthorized_redirect_uri"]
-                        st.message = f"请使用 {account.email} 在浏览器中打开授权链接并确认后点击继续。"
-                        st.confirm_event.wait(timeout=540)
+                    if not dry_data.get("success"):
+                        uri = dry_data.get("unauthorized_redirect_uri")
+                        if not uri:
+                            detail = dry_data.get("error") or dry_data.get("message") or f"HTTP {r_dry.status_code}"
+                            st.status = "failed"
+                            st.consent_url = None
+                            st.message = f"Drive 凭据预检失败 ({detail})，请检查账号 {account_email} 的授权状态。"
+                            return True
                         if st.cancelled:
                             st.status = "failed"
+                            st.consent_url = None
                             st.message = "用户取消了 Drive 挂载。"
                             return True
+                        st.status = "waiting_consent"
+                        st.consent_url = uri
+                        st.message = f"请使用 {account_email} 在浏览器中打开授权链接并确认后点击继续。"
+                        confirmed = st.confirm_event.wait(timeout=540)
+                        if st.cancelled or not confirmed:
+                            st.status = "failed"
+                            st.consent_url = None
+                            st.message = "用户取消了 Drive 挂载。" if st.cancelled else "等待 Drive 授权超时。"
+                            return True
+                    if st.cancelled:
+                        st.status = "failed"
+                        st.consent_url = None
+                        st.message = "用户取消了 Drive 挂载。"
+                        return True
                     st.status = "mounting"
+                    st.consent_url = None
                     st.message = "正在向 Colab 运行时传播 Drive 凭据..."
                     params["dryrun"] = "false"
                     r_prop = auth_session.post(
@@ -480,10 +518,11 @@ class RuntimeExecutor:
                     if not r_prop.ok:
                         st.status = "failed"
                         st.message = (
-                            f"凭据传播失败 (HTTP {r_prop.status_code})，请确认浏览器授权时选择了账号 {account.email}。"
+                            f"凭据传播失败 (HTTP {r_prop.status_code})，请确认浏览器授权时选择了账号 {account_email}。"
                         )
                 except Exception as exc:
                     st.status = "failed"
+                    st.consent_url = None
                     st.message = f"Drive 挂载出错: {exc}"
                 finally:
                     try:
@@ -492,20 +531,37 @@ class RuntimeExecutor:
                         pass
                 return True
 
+            def _stdin_hook(_msg: Any) -> str:
+                try:
+                    if rt._kernel_client is not None:
+                        rt._kernel_client._manager.client.input("")
+                except Exception:
+                    pass
+                return ""
+
             rt.colab_request_hook = _drive_hook
             try:
-                rt.execute_code(
+                outputs = rt.execute_code(
                     f"from google.colab import drive\ndrive.mount({mount_path!r})",
                     allow_stdin=True,
-                    stdin_hook=lambda _p: "",
+                    stdin_hook=_stdin_hook,
                     timeout=600,
                 )
-                if st.status != "failed":
+                err_item = next((o for o in (outputs or []) if o.get("output_type") == "error"), None)
+                if err_item is not None and st.status != "failed" and not st.cancelled:
+                    ename = err_item.get("ename") or "Error"
+                    evalue = err_item.get("evalue") or ""
+                    st.status = "failed"
+                    st.consent_url = None
+                    st.message = f"{ename}: {evalue}".strip(": ")
+                elif st.status != "failed" and not st.cancelled:
                     st.status = "completed"
+                    st.consent_url = None
                     st.message = f"Google Drive 已成功挂载到 {mount_path}"
             except Exception as exc:
-                if st.status != "failed":
+                if st.status != "failed" and not st.cancelled:
                     st.status = "failed"
+                    st.consent_url = None
                     st.message = str(exc)
             finally:
                 try:

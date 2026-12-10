@@ -61,6 +61,9 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
+    # Outermost ASGI middleware: routes <slug>.<COLAB_HUB_PROXY_BASE_DOMAIN> directly to active port forwards
+    app.add_middleware(forwards_router.SubdomainProxyMiddleware)
+
     @app.get("/api/health", tags=["system"])
     async def health() -> dict:
         return {"status": "ok", "version": "0.1.0", "demo_mode": settings.demo_mode}

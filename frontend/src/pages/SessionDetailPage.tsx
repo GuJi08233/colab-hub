@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -76,8 +76,35 @@ export function SessionDetailPage() {
     }
   }, [session, metaInit]);
 
-  // DriveMount modal state
+  // DriveMount modal state & polling refs
   const [driveModal, setDriveModal] = useState<any>(null);
+  const [driveStarting, setDriveStarting] = useState(false);
+  const [driveConfirming, setDriveConfirming] = useState(false);
+  const drivePollTimerRef = useRef<number | null>(null);
+  const drivePollAbortRef = useRef<AbortController | null>(null);
+  const drivePollSessionRef = useRef<number>(0);
+
+  const stopDrivePolling = () => {
+    drivePollSessionRef.current += 1;
+    if (drivePollTimerRef.current !== null) {
+      window.clearTimeout(drivePollTimerRef.current);
+      drivePollTimerRef.current = null;
+    }
+    if (drivePollAbortRef.current) {
+      drivePollAbortRef.current.abort();
+      drivePollAbortRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    stopDrivePolling();
+    setDriveModal(null);
+    setDriveStarting(false);
+    setDriveConfirming(false);
+    return () => {
+      stopDrivePolling();
+    };
+  }, [endpoint]);
 
   // Code Exec state
   const [execKind, setExecKind] = useState<"python" | "shell">("python");
@@ -189,26 +216,103 @@ export function SessionDetailPage() {
     refetch();
   };
 
-  const triggerDriveMount = async () => {
-    const res = await apiFetch<any>(`/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount`, {
-      method: "POST",
-      body: JSON.stringify({ mount_path: "/content/drive" }),
-    });
-    setDriveModal(res);
-    if (res.status === "starting" || res.status === "waiting_consent" || res.status === "mounting") {
-      const poll = window.setInterval(async () => {
-        try {
-          const st = await apiFetch<any>(
-            `/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount/${res.mount_id}`
-          );
-          setDriveModal(st);
-          if (st.status === "completed" || st.status === "failed") {
-            window.clearInterval(poll);
-          }
-        } catch {
-          window.clearInterval(poll);
+  const closeDriveModal = (cancelBackend = false) => {
+    const current = driveModal;
+    stopDrivePolling();
+    setDriveModal(null);
+    setDriveConfirming(false);
+
+    const shouldCancel =
+      cancelBackend ||
+      current?.status === "starting" ||
+      current?.status === "waiting_consent";
+
+    if (shouldCancel && current?.mount_id && endpoint) {
+      apiFetch(
+        `/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount/${current.mount_id}/confirm`,
+        {
+          method: "POST",
+          body: JSON.stringify({ cancel: true }),
         }
-      }, 2000);
+      ).catch(() => {
+        // ignore cancellation errors after modal is dismissed
+      });
+    }
+  };
+
+  const confirmDriveConsent = async () => {
+    if (!driveModal?.mount_id || driveConfirming) return;
+    setDriveConfirming(true);
+    try {
+      const st = await apiFetch<any>(
+        `/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount/${driveModal.mount_id}/confirm`,
+        {
+          method: "POST",
+          body: JSON.stringify({ cancel: false }),
+        }
+      );
+      setDriveModal((prev: any) => (prev && prev.mount_id === st.mount_id ? st : prev));
+    } catch (err: any) {
+      setDriveModal((prev: any) =>
+        prev ? { ...prev, status: "failed", message: err?.message || "确认授权失败" } : prev
+      );
+    } finally {
+      setDriveConfirming(false);
+    }
+  };
+
+  const triggerDriveMount = async () => {
+    if (driveStarting) return;
+    stopDrivePolling();
+    const sessionToken = drivePollSessionRef.current;
+    const ep = endpoint;
+    setDriveStarting(true);
+    try {
+      const res = await apiFetch<any>(`/api/v1/sessions/${encodeURIComponent(ep)}/drivemount`, {
+        method: "POST",
+        body: JSON.stringify({ mount_path: "/content/drive" }),
+      });
+      if (drivePollSessionRef.current !== sessionToken) return;
+      setDriveModal(res);
+
+      const isActiveStatus = (status?: string) =>
+        status === "starting" || status === "waiting_consent" || status === "mounting";
+
+      if (isActiveStatus(res.status) && res.mount_id) {
+        const schedulePoll = () => {
+          drivePollTimerRef.current = window.setTimeout(async () => {
+            drivePollTimerRef.current = null;
+            if (drivePollSessionRef.current !== sessionToken) return;
+            const ctrl = new AbortController();
+            drivePollAbortRef.current = ctrl;
+            try {
+              const st = await apiFetch<any>(
+                `/api/v1/sessions/${encodeURIComponent(ep)}/drivemount/${res.mount_id}`,
+                { signal: ctrl.signal }
+              );
+              if (drivePollSessionRef.current !== sessionToken) return;
+              setDriveModal(st);
+              if (isActiveStatus(st.status)) {
+                schedulePoll();
+              } else {
+                drivePollAbortRef.current = null;
+              }
+            } catch {
+              if (drivePollSessionRef.current !== sessionToken) return;
+              drivePollAbortRef.current = null;
+            }
+          }, 2000);
+        };
+        schedulePoll();
+      }
+    } catch (err: any) {
+      if (drivePollSessionRef.current !== sessionToken) return;
+      setDriveModal({
+        status: "failed",
+        message: err?.message || "启动 Google Drive 挂载失败",
+      });
+    } finally {
+      setDriveStarting(false);
     }
   };
 
@@ -330,7 +434,7 @@ export function SessionDetailPage() {
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          <Button size="sm" variant="secondary" onClick={triggerDriveMount}>
+          <Button size="sm" variant="secondary" onClick={triggerDriveMount} disabled={driveStarting}>
             <HardDrive className="h-3.5 w-3.5" /> 挂载 Drive
           </Button>
           <Button
@@ -953,19 +1057,31 @@ export function SessionDetailPage() {
           <div className="grid gap-3 md:grid-cols-2">
             {forwards.map((f) => (
               <Card key={f.id} className="flex items-center justify-between gap-2 text-xs">
-                <div>
+                <div className="min-w-0">
                   <div className="font-semibold">
                     {f.label} <Badge tone={statusTone(f.status)}>{f.status}</Badge>
                   </div>
                   <div className="mt-1 font-mono text-slate-400">
                     VPS {f.local_host}:{f.local_port} → VM :{f.remote_port}
                   </div>
+                  {f.subdomain_url && (
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-400" title={f.subdomain_url}>
+                      {f.subdomain_url}
+                    </div>
+                  )}
                 </div>
-                <div className="flex gap-1.5">
+                <div className="flex shrink-0 gap-1.5">
+                  {f.subdomain_url && (
+                    <a href={f.subdomain_url} target="_blank" rel="noreferrer">
+                      <Button size="sm">
+                        <ExternalLink className="h-3.5 w-3.5" /> 子域名打开
+                      </Button>
+                    </a>
+                  )}
                   {f.proxy_url && (
                     <a href={f.proxy_url} target="_blank" rel="noreferrer">
-                      <Button size="sm">
-                        <ExternalLink className="h-3.5 w-3.5" /> 打开代理页
+                      <Button size="sm" variant={f.subdomain_url ? "secondary" : "primary"}>
+                        <ExternalLink className="h-3.5 w-3.5" /> {f.subdomain_url ? "子路径" : "打开代理页"}
                       </Button>
                     </a>
                   )}
@@ -999,16 +1115,16 @@ export function SessionDetailPage() {
       </Modal>
 
       {/* DriveMount Interactive Modal */}
-      <Modal open={!!driveModal} title="Google Drive 挂载向导" onClose={() => setDriveModal(null)}>
+      <Modal open={!!driveModal} title="Google Drive 挂载向导" onClose={() => closeDriveModal()}>
         <div className="space-y-3 text-xs">
           <div className="flex items-center gap-2">
             <span>状态：</span>
             <Badge tone={statusTone(driveModal?.status || "")}>{driveModal?.status}</Badge>
           </div>
-          <p className="text-slate-300">{driveModal?.message}</p>
-          {driveModal?.consent_url && (
+          <p className="text-slate-600 dark:text-slate-300">{driveModal?.message}</p>
+          {driveModal?.status === "waiting_consent" && driveModal?.consent_url && (
             <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
-              <div className="text-amber-200">
+              <div className="text-amber-700 dark:text-amber-200">
                 请务必使用账号 <strong>{driveModal.account_email}</strong> 打开下方链接并授权：
               </div>
               <a
@@ -1020,31 +1136,24 @@ export function SessionDetailPage() {
                 <ExternalLink className="h-3.5 w-3.5" /> 打开 Google Drive 授权页
               </a>
               <div className="pt-2 flex gap-2">
-                <Button
-                  size="sm"
-                  onClick={() =>
-                    apiFetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount/${driveModal.mount_id}/confirm`, {
-                      method: "POST",
-                      body: JSON.stringify({ cancel: false }),
-                    })
-                  }
-                >
+                <Button size="sm" onClick={confirmDriveConsent} disabled={driveConfirming}>
                   我已完成授权，继续挂载
                 </Button>
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => {
-                    apiFetch(`/api/v1/sessions/${encodeURIComponent(endpoint)}/drivemount/${driveModal.mount_id}/confirm`, {
-                      method: "POST",
-                      body: JSON.stringify({ cancel: true }),
-                    });
-                    setDriveModal(null);
-                  }}
+                  onClick={() => closeDriveModal(true)}
                 >
                   取消
                 </Button>
               </div>
+            </div>
+          )}
+          {driveModal?.status !== "waiting_consent" && (
+            <div className="flex justify-end pt-1">
+              <Button size="sm" variant="secondary" onClick={() => closeDriveModal()}>
+                {driveModal?.status === "starting" ? "取消" : "关闭"}
+              </Button>
             </div>
           )}
         </div>

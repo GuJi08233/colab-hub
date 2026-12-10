@@ -9,7 +9,7 @@
 - **会话生命周期与分组标签**：按需申请 CPU / T4 / L4 / G4 / A100 / H100 / TPU，支持最低显存筛选重试、会话分组/标签过滤、批量停机、一键打开 Colab 网页端与孤儿/浏览器未托管会话检测。
 - **单通道复用 AsyncSSH**：每个 Colab VM 仅建立 1 条 `/colab/ssh` 连接（规避 HTTP 429 限制），在其上复用：
   - **网页终端（`xterm.js`）**：自动接入 `tmux` 断线不丢任务，支持窗口自适应缩放；
-  - **端口转发 + 鉴权域名路径代理（HTTP / SSE / WebSocket）**：Colab 端口仅通过复用 SSH 监听在 VPS 本机 `127.0.0.1`，不对外裸露；HTTP/WS 服务自动映射为 `https://<你的域名>/p/<自定义路径或ID>/`，强制复用面板登录 Cookie JWT（未登录自动跳 `/login`）或 `Authorization: Bearer ch_...` API Key 鉴权，直接支持 Gradio / Streamlit / ComfyUI / TensorBoard / vLLM / llama.cpp 流式接口；
+  - **端口转发 + 鉴权域名路径 / 独立子域名代理（HTTP / SSE / WebSocket）**：Colab 端口仅通过复用 SSH 监听在 VPS 本机 `127.0.0.1`，不对外裸露；HTTP/WS 服务默认映射为 `https://<你的域名>/p/<自定义路径或ID>/`（内置 HTML/CSS/静态导入路径重写与运行时 `fetch`/`XHR`/`EventSource`/`WebSocket` 代理 shim，兼容 AstrBot 等根路径 Vite/Vue/React 面板），配置 `COLAB_HUB_PROXY_BASE_DOMAIN` 后还可自动映射为 `https://<slug>.<域名>/` 独立子域名根路径；强制复用面板登录 Cookie JWT（支持跨子域自动共享，不冲突上游自带 `Authorization: Bearer` 令牌）或 `Authorization: Bearer ch_...` API Key 鉴权，直接支持 AstrBot / Gradio / Streamlit / ComfyUI / TensorBoard / vLLM / llama.cpp 流式接口；
   - **远程文件与进程管理**：SFTP 优先（降级 Contents API）的文件预览/上传/下载/新建/删除，以及 GPU (`nvidia-smi`) 与系统进程扫描/强杀。
 - **在线执行、实时日志与 Drive 挂载**：基于 `ColabRuntime` 流式执行 Python/Shell（支持内联图表输出）；WebSocket 实时 `tail` 日志并自动解析 `tqdm` 进度条与 `loss`/`val_loss`/`lr` 曲线；内置网页交互式 `drivemount` 授权向导。
 - **双层成本护栏与保活**：VM 端独立 `watchdog.py`（VPS 离线时也能自毁停机）+ 服务端闲置自动停、最长运行时长、消费上限、账号余额止损与可选 Keep-Alive 心跳。

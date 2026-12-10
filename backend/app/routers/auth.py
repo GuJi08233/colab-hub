@@ -43,6 +43,7 @@ async def auth_status(request: Request, db: AsyncSession = Depends(get_db)) -> d
         "initialized": user_count > 0,
         "demo_mode": settings.demo_mode,
         "app_name": settings.app_name,
+        "proxy_base_domain": settings.resolved_proxy_base_domain(),
     }
 
 

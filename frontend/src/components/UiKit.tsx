@@ -76,7 +76,11 @@ export function statusTone(status: string): "emerald" | "amber" | "rose" | "slat
     case "stopping":
     case "queued":
     case "installing":
+    case "waiting_consent":
       return "amber";
+    case "starting":
+    case "mounting":
+      return "sky";
     case "orphan":
     case "failed":
     case "error":
@@ -140,6 +144,7 @@ export function Modal({
         <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
           <h3 className="text-base font-semibold text-slate-900 dark:text-white">{title}</h3>
           <button
+            type="button"
             onClick={onClose}
             className="rounded-lg px-2 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >

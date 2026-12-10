@@ -131,6 +131,7 @@ export interface PortForwardItem {
   protocol: "http" | "tcp";
   status: string;
   proxy_url?: string | null;
+  subdomain_url?: string | null;
   last_error?: string | null;
   created_at?: string | null;
 }

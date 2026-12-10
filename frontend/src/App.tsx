@@ -25,14 +25,18 @@ function AppInner() {
   const [booting, setBooting] = useState(true);
   const [initialized, setInitialized] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
+  const [proxyBaseDomain, setProxyBaseDomain] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
 
   useEffect(() => {
     (async () => {
       try {
-        const st = await apiFetch<{ initialized: boolean; demo_mode: boolean }>("/api/v1/auth/status");
+        const st = await apiFetch<{ initialized: boolean; demo_mode: boolean; proxy_base_domain?: string | null }>(
+          "/api/v1/auth/status"
+        );
         setInitialized(st.initialized);
         setDemoMode(st.demo_mode);
+        setProxyBaseDomain(st.proxy_base_domain ?? null);
         if (st.initialized) {
           try {
             const me = await apiFetch<User>("/api/v1/auth/me");
@@ -67,7 +71,7 @@ function AppInner() {
   }
 
   if (!user) {
-    return <LoginPage onLogin={(u) => setUser(u)} />;
+    return <LoginPage proxyBaseDomain={proxyBaseDomain} onLogin={(u) => setUser(u)} />;
   }
 
   return (

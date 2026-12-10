@@ -31,8 +31,10 @@ class Settings(BaseSettings):
 
     # Reverse proxy / cookie settings
     public_origin: str | None = None
+    proxy_base_domain: str | None = None  # e.g. "colab.example.com" -> https://<slug>.colab.example.com/
     trusted_proxies: str = "127.0.0.1,::1"
     cookie_name: str = "colab_hub_session"
+    cookie_domain: str | None = None  # auto-defaults to ".<proxy_base_domain>" when matching host
     cookie_secure: str = "auto"  # "auto" | "true" | "false"
     cookie_samesite: str = "lax"
     jwt_expire_minutes: int = 60 * 24 * 7  # 7 days
@@ -84,6 +86,29 @@ class Settings(BaseSettings):
             if po and po not in items:
                 items.append(po)
         return items
+
+    def resolved_proxy_base_domain(self) -> str | None:
+        raw = (self.proxy_base_domain or "").strip().lower().lstrip(".")
+        if not raw:
+            return None
+        if "://" in raw:
+            raw = raw.split("://", 1)[1]
+        raw = raw.split("/", 1)[0].split(":", 1)[0].strip().lstrip(".")
+        return raw or None
+
+    def resolved_cookie_domain(self, request_host: str | None = None) -> str | None:
+        explicit = (self.cookie_domain or "").strip().lower()
+        if explicit:
+            return explicit
+        base = self.resolved_proxy_base_domain()
+        if not base:
+            return None
+        if request_host:
+            host_only = request_host.split(",", 1)[0].strip().split(":", 1)[0].strip().lower()
+            if host_only == base or host_only.endswith("." + base):
+                return f".{base}"
+            return None
+        return f".{base}"
 
     def resolved_frontend_dist(self) -> Path | None:
         if self.frontend_dist_dir:

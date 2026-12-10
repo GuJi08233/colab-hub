@@ -52,8 +52,9 @@ export function ForwardsPage() {
       <div>
         <h1 className="text-xl font-bold">端口转发与域名路径代理</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Colab 端口通过复用 SSH 仅监听在 VPS 本机 127.0.0.1；HTTP/WebSocket 服务自动映射为当前域名下的{" "}
-          <code className="text-indigo-400">{window.location.origin}/p/路径名/</code>，强制要求面板登录 Cookie 或 API Key 鉴权
+          Colab 端口通过复用 SSH 仅监听在 VPS 本机 127.0.0.1；HTTP/WebSocket 服务默认映射为{" "}
+          <code className="text-indigo-400">{window.location.origin}/p/路径名/</code>（自动重写子路径静态资源与 API 请求），配置{" "}
+          <code className="text-indigo-400">COLAB_HUB_PROXY_BASE_DOMAIN</code> 后同时提供独立子域名根路径访问，统一强制面板 Cookie 或 API Key 鉴权
         </p>
       </div>
 
@@ -84,12 +85,12 @@ export function ForwardsPage() {
             />
           </div>
           <div>
-            <label className="mb-1 block text-slate-400">域名路径名（可选，如 gradio / vllm）</label>
+            <label className="mb-1 block text-slate-400">路径 / 子域名标识（可选，如 astrbot / gradio）</label>
             <input
               value={slug}
               onChange={(e) => setSlug(e.target.value)}
-              placeholder="留空自动生成ID"
-              className="w-44 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+              placeholder="小写字母/数字/-，留空自动生成"
+              className="w-48 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
             />
           </div>
           <div>
@@ -132,6 +133,11 @@ export function ForwardsPage() {
                 <div className="truncate font-mono text-[11px] text-slate-400">
                   {f.endpoint} · {f.local_host}:{f.local_port} → :{f.remote_port}
                 </div>
+                {f.subdomain_url && (
+                  <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-400" title={f.subdomain_url}>
+                    {f.subdomain_url}
+                  </div>
+                )}
                 {f.proxy_url && (
                   <div className="mt-0.5 truncate font-mono text-[11px] text-indigo-400">
                     {window.location.origin}{f.proxy_url}
@@ -139,11 +145,18 @@ export function ForwardsPage() {
                 )}
               </div>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex shrink-0 gap-1.5">
+              {f.subdomain_url && (
+                <a href={f.subdomain_url} target="_blank" rel="noreferrer">
+                  <Button size="sm">
+                    <ExternalLink className="h-3.5 w-3.5" /> 子域名访问
+                  </Button>
+                </a>
+              )}
               {f.proxy_url && (
                 <a href={f.proxy_url} target="_blank" rel="noreferrer">
-                  <Button size="sm">
-                    <ExternalLink className="h-3.5 w-3.5" /> 访问
+                  <Button size="sm" variant={f.subdomain_url ? "secondary" : "primary"}>
+                    <ExternalLink className="h-3.5 w-3.5" /> {f.subdomain_url ? "子路径" : "访问"}
                   </Button>
                 </a>
               )}

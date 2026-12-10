@@ -6,6 +6,7 @@ import pytest
 
 from app.services.demo_backend import demo_store
 from app.services.log_parser import parse_log_analysis
+from app.services.runtime_exec import DriveMountState, RuntimeExecutor
 from app.services.telemetry import telemetry_poller
 
 
@@ -160,3 +161,39 @@ def test_log_parser_detects_fatal_error():
     assert res["ended_fatal"] is True
     assert res["error_count"] >= 2
     assert len(res["metric_series"]["loss"]) == 2
+
+
+def test_drivemount_confirm_and_cancel_state_transitions():
+    executor = RuntimeExecutor()
+    st_starting = DriveMountState(
+        mount_id="m-starting",
+        endpoint="ep-1",
+        account_email="user@example.com",
+        mount_path="/content/drive",
+        status="starting",
+        message="正在初始化 Google Drive 挂载...",
+    )
+    executor._drive_mounts[st_starting.mount_id] = st_starting
+
+    res_cancel = executor.confirm_drivemount("m-starting", cancel=True)
+    assert res_cancel["status"] == "failed"
+    assert res_cancel["consent_url"] is None
+    assert st_starting.cancelled is True
+    assert st_starting.confirm_event.is_set()
+
+    st_waiting = DriveMountState(
+        mount_id="m-waiting",
+        endpoint="ep-1",
+        account_email="user@example.com",
+        mount_path="/content/drive",
+        status="waiting_consent",
+        consent_url="https://accounts.google.com/consent",
+        message="请授权",
+    )
+    executor._drive_mounts[st_waiting.mount_id] = st_waiting
+
+    res_confirm = executor.confirm_drivemount("m-waiting", cancel=False)
+    assert res_confirm["status"] == "mounting"
+    assert res_confirm["consent_url"] is None
+    assert st_waiting.cancelled is False
+    assert st_waiting.confirm_event.is_set()

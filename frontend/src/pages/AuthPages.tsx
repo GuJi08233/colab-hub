@@ -97,11 +97,31 @@ export function SetupPage({ onComplete }: { onComplete: (u: User) => void }) {
   );
 }
 
-export function LoginPage({ onLogin }: { onLogin: (u: User) => void }) {
+export function LoginPage({
+  onLogin,
+  proxyBaseDomain = null,
+}: {
+  onLogin: (u: User) => void;
+  proxyBaseDomain?: string | null;
+}) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const isAllowedNextUrl = (nextParam: string): boolean => {
+    if (nextParam.startsWith("/p/")) return true;
+    if (!proxyBaseDomain) return false;
+    try {
+      const parsed = new URL(nextParam);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase();
+      const base = proxyBaseDomain.toLowerCase().replace(/^\.+/, "");
+      return host.endsWith("." + base) && host.length > base.length + 1;
+    } catch {
+      return false;
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -113,7 +133,7 @@ export function LoginPage({ onLogin }: { onLogin: (u: User) => void }) {
         body: JSON.stringify({ username, password }),
       });
       const nextParam = new URLSearchParams(window.location.search).get("next");
-      if (nextParam && nextParam.startsWith("/p/")) {
+      if (nextParam && isAllowedNextUrl(nextParam)) {
         window.location.href = nextParam;
         return;
       }

@@ -115,6 +115,8 @@ def is_https_request(request: Request) -> bool:
 
 
 def set_session_cookie(response: Response, request: Request, token: str) -> None:
+    req_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    cookie_domain = settings.resolved_cookie_domain(req_host)
     response.set_cookie(
         key=settings.cookie_name,
         value=token,
@@ -123,16 +125,20 @@ def set_session_cookie(response: Response, request: Request, token: str) -> None
         samesite=settings.cookie_samesite.lower(),  # type: ignore[arg-type]
         max_age=settings.jwt_expire_minutes * 60,
         path="/",
+        domain=cookie_domain,
     )
 
 
 def clear_session_cookie(response: Response, request: Request) -> None:
+    req_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    cookie_domain = settings.resolved_cookie_domain(req_host)
     response.delete_cookie(
         key=settings.cookie_name,
         httponly=True,
         secure=is_https_request(request),
         samesite=settings.cookie_samesite.lower(),  # type: ignore[arg-type]
         path="/",
+        domain=cookie_domain,
     )
 
 
@@ -229,6 +235,58 @@ async def resolve_principal_from_token_or_cookie(
         )
 
     return None
+
+
+async def resolve_proxy_principal(
+    db: AsyncSession,
+    *,
+    authorization: str | None = None,
+    cookie_token: str | None = None,
+) -> tuple[AuthPrincipal | None, bool]:
+    """Authenticate a port-forward proxy request without breaking upstream Authorization headers.
+
+    Returns ``(principal, strip_authorization_header)``.
+    - Colab Hub API keys (``Bearer ch_...``) authenticate directly and are stripped before forwarding.
+    - Otherwise a valid panel session cookie authenticates the user while preserving any upstream
+      ``Authorization`` header (e.g. AstrBot / Open WebUI's own Bearer JWT).
+    - Finally, a non-``ch_`` Bearer token is tried as a panel JWT without failing when it belongs
+      to an upstream service.
+    """
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+        if raw_token.startswith("ch_"):
+            principal = await resolve_principal_from_token_or_cookie(
+                db,
+                authorization=authorization,
+                cookie_token=None,
+            )
+            return principal, True
+
+    if cookie_token:
+        try:
+            principal = await resolve_principal_from_token_or_cookie(
+                db,
+                authorization=None,
+                cookie_token=cookie_token,
+            )
+            if principal is not None:
+                return principal, False
+        except HTTPException:
+            pass
+
+    if authorization and authorization.lower().startswith("bearer "):
+        try:
+            principal = await resolve_principal_from_token_or_cookie(
+                db,
+                authorization=authorization,
+                cookie_token=None,
+            )
+            if principal is not None:
+                return principal, True
+        except HTTPException:
+            pass
+
+    return None, False
 
 
 async def get_current_principal(

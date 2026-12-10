@@ -57,6 +57,13 @@ services:
       # 用于 CORS 与 CSRF Origin 白名单补充；若反代正确透传了 Host / X-Forwarded-Host，留空也可正常工作
       COLAB_HUB_PUBLIC_ORIGIN: "${COLAB_HUB_PUBLIC_ORIGIN:-}"
 
+      # 可选：独立子域名代理基础域名（例如 colab.example.com）
+      # 启用后端口转发除 /p/<slug>/ 外还会生成 https://<slug>.colab.example.com/ 根路径入口（零路径重写，适合 AstrBot / Open WebUI 等任意前端）
+      COLAB_HUB_PROXY_BASE_DOMAIN: "${COLAB_HUB_PROXY_BASE_DOMAIN:-}"
+
+      # 可选：Cookie Domain（启用独立子域名代理时留空会自动按 .<COLAB_HUB_PROXY_BASE_DOMAIN> 共享登录态）
+      COLAB_HUB_COOKIE_DOMAIN: "${COLAB_HUB_COOKIE_DOMAIN:-}"
+
       # Cookie 的 Secure 标志策略：
       #   - auto  （推荐）根据请求协议或反代头 X-Forwarded-Proto: https 自动决定
       #   - true  强制仅允许 HTTPS 发送 Cookie（确定全程走 HTTPS 反代时可用）
