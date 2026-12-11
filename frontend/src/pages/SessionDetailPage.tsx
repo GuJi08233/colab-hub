@@ -732,7 +732,7 @@ export function SessionDetailPage() {
                   <span className="font-semibold">{c.title}</span>
                   <span className="font-mono text-slate-500 dark:text-slate-300">
                     {c.cur}
-                    {c.pct != null ? ` (${Math.round(c.pct)}%)` : ""}
+                    {c.pct != null && c.unit !== "%" ? ` (${Math.round(c.pct)}%)` : ""}
                   </span>
                 </div>
                 {c.pct != null && (

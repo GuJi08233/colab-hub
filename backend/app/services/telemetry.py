@@ -253,6 +253,34 @@ def _pick_float(mapping: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+def _extract_gpu_util_pct(gpu_obj: dict[str, Any]) -> float | None:
+    """Normalize GPU utilization to 0..100%.
+
+    Google Colab's `/api/colab/resources` reports `gpuUtilization` as a 0.0..1.0 fraction
+    (e.g. `1.0` = 100%, `0.19` = 19%), whereas explicit `*Percent`/`*_pct` fields or some
+    third-party exporters already use 0..100.
+    """
+    explicit_pct = _pick_float(
+        gpu_obj,
+        "gpuUtilizationPercent",
+        "gpu_utilization_pct",
+        "gpu_util_pct",
+        "utilizationPercent",
+        "utilization_pct",
+    )
+    if explicit_pct is not None:
+        if explicit_pct < 0:
+            return None
+        return min(100.0, explicit_pct)
+
+    raw = _pick_float(gpu_obj, "gpuUtilization", "gpu_utilization", "utilization")
+    if raw is None or raw < 0:
+        return None
+    if raw <= 1.0:
+        return raw * 100.0
+    return min(100.0, raw)
+
+
 def parse_colab_resources_payload(res_data: Any) -> dict[str, Any] | None:
     """Parse Colab `/api/colab/resources` or jupyter-resource-usage payloads flexibly."""
     if not isinstance(res_data, dict):
@@ -320,7 +348,7 @@ def parse_colab_resources_payload(res_data: Any) -> dict[str, Any] | None:
                 used_sum_b += u_b
             if t_b is not None:
                 total_sum_b += t_b
-            u_pct = _pick_float(g, "gpuUtilization", "gpu_utilization", "utilization")
+            u_pct = _extract_gpu_util_pct(g)
             if u_pct is not None:
                 utils.append(u_pct)
         vram_used = round(used_sum_b / GIB, 2)

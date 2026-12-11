@@ -151,9 +151,11 @@ def test_compute_spend_ignores_topups():
 
 
 def test_colab_xssi_and_resources_payload_parsing():
+    # Real Google Colab `/api/colab/resources` payload reports gpuUtilization in 0.0..1.0 ratio
     raw = ")]}'\n" + (
         '{"memory":{"totalBytes":"13616353280","freeBytes":"9321385984"},'
-        '"gpus":[{"name":"Tesla T4","memoryUsedBytes":"2147483648","memoryTotalBytes":"16106127360","gpuUtilization":47.5}],'
+        '"gpus":[{"name":"Tesla T4","memoryUsedBytes":"2147483648","memoryTotalBytes":"16106127360",'
+        '"gpuUtilization":0.475,"memoryUtilization":0.19,"everUsed":true}],'
         '"disks":[{"filesystem":{"label":"/content","totalBytes":"120903335936","usedBytes":"42949672960"}}]}'
     )
     decoded = _decode_colab_json(raw)
@@ -168,6 +170,30 @@ def test_colab_xssi_and_resources_payload_parsing():
     assert parsed["vram_mib"] == 15360
     assert parsed["disk_used_gib"] == 40.0
     assert parsed["disk_total_gib"] == 112.6
+
+    # Edge cases for GPU utilization normalization: 0.0 -> 0%, 0.01 -> 1%, 1.0 -> 100%, >1.0 stays 0..100%
+    for raw_u, expected_pct in [
+        ({"gpuUtilization": 0.0}, 0.0),
+        ({"gpuUtilization": 0.01}, 1.0),
+        ({"gpuUtilization": 0.2}, 20.0),
+        ({"gpuUtilization": 1.0}, 100.0),
+        ({"gpuUtilization": 78.5}, 78.5),
+        ({"gpuUtilizationPercent": 1.0}, 1.0),
+    ]:
+        p = parse_colab_resources_payload(
+            {
+                "gpus": [
+                    {
+                        "name": "Tesla T4",
+                        "memoryUsedBytes": 1024**3,
+                        "memoryTotalBytes": 15 * (1024**3),
+                        **raw_u,
+                    }
+                ]
+            }
+        )
+        assert p is not None
+        assert p["gpu_util_pct"] == expected_pct
 
     # jupyter-resource-usage /api/metrics/v1 format
     jru = parse_colab_resources_payload({"rss": 2 * (1024 ** 3), "limits": {"memory": {"rss": 16 * (1024 ** 3)}}})
