@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,6 +33,13 @@ from app.services.webhook_service import dispatch_webhook_event
 from app.services.ws_hub import event_hub
 
 logger = logging.getLogger("colab-hub.sources")
+
+_TOKEN_QUERY_RE = re.compile(r"(colab-runtime-proxy-token=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _redact_error(exc: Exception) -> str:
+    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", str(exc))
+
 
 _PARAM_LINE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?P<value>.+?)\s*#\s*@param\b(?P<meta>.*)$"
@@ -572,15 +580,19 @@ async def _execute_job_background(
 
         # Real Colab execution
         async with factory() as db:
-            # 1. Upload source & optional setup script
+            # 1. Upload source & optional setup script (upload_vm_file auto-creates job_dir_rel)
+            q_job_dir = shlex.quote(f"/{job_dir_rel}")
+            q_log = shlex.quote(f"/{log_rel}")
+            q_src = shlex.quote(f"/{job_dir_rel}/{filename}")
             await upload_vm_file(db, endpoint, job_dir_rel, filename, content.encode("utf-8"))
             if setup_preview:
                 setup_name = setup_preview["filename"]
+                q_setup = shlex.quote(f"/{job_dir_rel}/{setup_name}")
                 await upload_vm_file(db, endpoint, job_dir_rel, setup_name, setup_preview["content"].encode("utf-8"))
                 if setup_name.lower().endswith(".txt"):
-                    setup_cmd = f"pip install -q -r /{job_dir_rel}/{setup_name} >> /{log_rel} 2>&1"
+                    setup_cmd = f"pip install -q -r {q_setup} >> {q_log} 2>&1"
                 else:
-                    setup_cmd = f"bash /{job_dir_rel}/{setup_name} >> /{log_rel} 2>&1"
+                    setup_cmd = f"bash {q_setup} >> {q_log} 2>&1"
                 await runtime_executor.execute_code(db, endpoint, setup_cmd, kind="shell", timeout=600.0)
 
             job = await db.get(JobRun, job_id)
@@ -594,12 +606,16 @@ async def _execute_job_background(
                 await upload_vm_file(
                     db, endpoint, job_dir_rel, "params.json", json.dumps(parameters, ensure_ascii=False).encode("utf-8")
                 )
-                cmd = f"python3 -u /{job_dir_rel}/worker.py /{job_dir_rel} /{job_dir_rel}/{filename} /{job_dir_rel}/params.json"
+                q_worker = shlex.quote(f"/{job_dir_rel}/worker.py")
+                q_params = shlex.quote(f"/{job_dir_rel}/params.json")
+                cmd = f"python3 -u {q_worker} {q_job_dir} {q_src} {q_params}"
             elif kind == "shell":
-                cmd = f"bash /{job_dir_rel}/{filename} >> /{log_rel} 2>&1"
+                cmd = f"bash {q_src} >> {q_log} 2>&1"
             else:
-                env_prefix = " ".join(f"{k}={json.dumps(str(v))}" for k, v in parameters.items() if k.isidentifier())
-                cmd = f"{env_prefix} python3 -u /{job_dir_rel}/{filename} >> /{log_rel} 2>&1".strip()
+                env_prefix = " ".join(
+                    f"{k}={shlex.quote(str(v))}" for k, v in parameters.items() if k.isidentifier()
+                )
+                cmd = f"{env_prefix} python3 -u {q_src} >> {q_log} 2>&1".strip()
 
             await runtime_executor.execute_code(db, endpoint, cmd, kind="shell", timeout=None)
 
@@ -636,22 +652,23 @@ async def _execute_job_background(
                 )
         await event_hub.broadcast("job.update", {"job_id": job_id, "status": "completed", "endpoint": endpoint})
     except Exception as exc:
-        logger.warning("Job %s failed: %s", job_id, exc)
+        safe_err = _redact_error(exc)
+        logger.warning("Job %s failed: %s", job_id, safe_err)
         async with factory() as db:
             job = await db.get(JobRun, job_id)
             if job:
                 job.status = "failed"
-                job.error_message = str(exc)[:1000]
+                job.error_message = safe_err[:1000]
                 job.finished_at = utcnow()
                 await db.commit()
                 await dispatch_webhook_event(
                     db,
                     event_type="job.failed",
                     title=f"任务失败：{filename}",
-                    message=f"在 {endpoint} 上执行失败：{str(exc)[:300]}",
+                    message=f"在 {endpoint} 上执行失败：{safe_err[:300]}",
                     details={"job_id": job_id, "endpoint": endpoint},
                     dedup_key=f"job:{job_id}:failed",
                 )
         await event_hub.broadcast(
-            "job.update", {"job_id": job_id, "status": "failed", "endpoint": endpoint, "error": str(exc)[:300]}
+            "job.update", {"job_id": job_id, "status": "failed", "endpoint": endpoint, "error": safe_err[:300]}
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.database import get_session_factory
 from app.models import GoogleAccount, SessionMeta, utcnow
 from app.security import record_audit
 from app.services.colab_manager import colab_manager
@@ -24,13 +27,29 @@ class GuardrailEngine:
     def __init__(self) -> None:
         self._last_keep_alive: dict[str, datetime] = {}
 
+    async def _arm_watchdog_background(self, endpoint: str) -> None:
+        factory = get_session_factory()
+        async with factory() as sdb:
+            try:
+                await runtime_executor.arm_vm_watchdog(sdb, endpoint)
+            except Exception as exc:
+                logger.warning("Background VM watchdog arm failed on %s: %s", endpoint, exc)
+
     async def on_session_created(self, meta: SessionMeta, db: AsyncSession) -> None:
         inject = bool(await get_setting(db, "inject_vm_watchdog", True))
         if inject and ((meta.max_runtime_min or 0) > 0 or ((meta.auto_stop_idle_min or 0) > 0 and not meta.keep_alive_enabled)):
-            try:
-                await runtime_executor.arm_vm_watchdog(db, meta.endpoint)
-            except Exception as exc:
-                logger.warning("Failed to arm VM watchdog on %s: %s", meta.endpoint, exc)
+            if settings.demo_mode:
+                try:
+                    await runtime_executor.arm_vm_watchdog(db, meta.endpoint)
+                except Exception as exc:
+                    logger.warning("Failed to arm VM watchdog on %s: %s", meta.endpoint, exc)
+            else:
+                # Run watchdog injection asynchronously so cold Jupyter kernel boot does not
+                # push session-creation / job-run HTTP requests over reverse-proxy / Cloudflare timeouts.
+                asyncio.create_task(
+                    self._arm_watchdog_background(meta.endpoint),
+                    name=f"watchdog-arm-{meta.endpoint[-8:]}",
+                )
 
         acc = await db.get(GoogleAccount, meta.google_account_id)
         await dispatch_webhook_event(

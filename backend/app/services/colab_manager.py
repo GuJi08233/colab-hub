@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import urllib.request
 import uuid
@@ -31,6 +32,7 @@ from colab_cli.utils import get_status_code
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,6 +63,61 @@ PUBLISHED_RATES_CU_H: dict[tuple[str, str], float] = {
     ("V5E1", "STANDARD"): 5.50,
     ("V6E1", "STANDARD"): 8.40,
 }
+
+
+_TOKEN_QUERY_RE = re.compile(r"(colab-runtime-proxy-token=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _redact_tokens(text: str) -> str:
+    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", text)
+
+
+def _summarize_colab_error_body(raw_body: str | None) -> str:
+    if not raw_body:
+        return ""
+    cleaned = raw_body.lstrip()
+    if cleaned.startswith(")]}'"):
+        cleaned = cleaned[4:].lstrip("\r\n ")
+    if not cleaned:
+        return ""
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        one_line = " ".join(cleaned.split())
+        return _redact_tokens(one_line[:240])
+    if isinstance(parsed, dict):
+        outcome = parsed.get("outcome")
+        if outcome is not None:
+            suffix = " (DENYLISTED / 账号受限)" if outcome == 5 else ""
+            extra = parsed.get("error") or parsed.get("message") or ""
+            return f"outcome={outcome}{suffix}" + (f": {extra}" if extra else "")
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("status") or json.dumps(err, ensure_ascii=False)
+            return _redact_tokens(str(msg)[:240])
+        if err:
+            return _redact_tokens(str(err)[:240])
+        if parsed.get("message"):
+            return _redact_tokens(str(parsed["message"])[:240])
+        return _redact_tokens(json.dumps(parsed, ensure_ascii=False)[:240])
+    return _redact_tokens(str(parsed)[:240])
+
+
+def _format_assign_validation_error(exc: ValidationError, accelerator: Accelerator) -> str:
+    for err in exc.errors():
+        inp = err.get("input")
+        if isinstance(inp, dict) and "outcome" in inp:
+            outcome = inp.get("outcome")
+            if outcome == 5:
+                return (
+                    f"Google Colab 拒绝分配 {accelerator.value}（outcome=5 / DENYLISTED）："
+                    "当前账号可能触发了风控限制，请先在 Colab 网页端检查或稍后再试。"
+                )
+            return (
+                f"Google Colab 拒绝分配 {accelerator.value}（outcome={outcome}）："
+                "可能已达到当前账号的 GPU 配额/冷却限制或暂无可用库存，请稍后再试、切换账号或改用 CPU。"
+            )
+    return f"Google Colab returned an unexpected assign response for {accelerator.value}: {exc}"
 
 
 def build_colab_browser_url(endpoint: str) -> str:
@@ -389,14 +446,25 @@ class ColabManager:
             proxy = res.runtime_proxy_info
             return res.endpoint, proxy.url, proxy.token, proxy.expires_at()
         except TooManyAssignmentsError as exc:
-            raise RuntimeError("Too many concurrent Colab sessions or quota exceeded.") from exc
+            raise RuntimeError("Too many concurrent Colab sessions or quota exceeded (HTTP 412).") from exc
+        except ValidationError as exc:
+            raise RuntimeError(_format_assign_validation_error(exc, accelerator)) from exc
         except ColabRequestError as exc:
             code = get_status_code(exc)
+            body_hint = _summarize_colab_error_body(getattr(exc, "response_body", None))
+            suffix = f" ({body_hint})" if body_hint else ""
             if code == 400 and accelerator != Accelerator.NONE:
-                raise RuntimeError(f"Account is not entitled to {accelerator.value} (HTTP 400).") from exc
+                raise RuntimeError(f"Account is not entitled to {accelerator.value} (HTTP 400){suffix}.") from exc
             if code == 503:
-                raise RuntimeError(f"Colab temporarily out of {accelerator.value} capacity (HTTP 503).") from exc
-            raise RuntimeError(str(exc)) from exc
+                raise RuntimeError(
+                    f"Colab temporarily out of {accelerator.value} capacity or restricted (HTTP 503){suffix}."
+                ) from exc
+            if code == 429:
+                raise RuntimeError(f"Google Colab rate limit / quota exceeded (HTTP 429){suffix}.") from exc
+            if code == 402:
+                raise RuntimeError(f"Google Colab compute units required for {accelerator.value} (HTTP 402){suffix}.") from exc
+            base_msg = _redact_tokens(str(exc))
+            raise RuntimeError(f"{base_msg}{suffix}") from exc
         finally:
             if old_retries is None:
                 os.environ.pop("COLAB_CLI_ASSIGN_RETRIES", None)

@@ -83,7 +83,7 @@ async def exec_code(
             status_str="failure",
             details={"kind": payload.kind, "error": str(exc)[:300]},
         )
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(exc)) from exc
 
     await record_audit(
         db,
@@ -182,7 +182,7 @@ async def reset_stale_ssh(
     try:
         res = await runtime_executor.kill_stale_sshd(db, endpoint)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(exc)) from exc
     await record_audit(
         db,
         action="session.ssh_reset",

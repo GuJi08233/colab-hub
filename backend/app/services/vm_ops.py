@@ -45,6 +45,58 @@ PROTECTED_PROCESS_MARKERS = (
 )
 
 
+_TOKEN_QUERY_RE = re.compile(r"(colab-runtime-proxy-token=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _redact_proxy_tokens(text: str) -> str:
+    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", text)
+
+
+def _raise_for_contents_status(resp: requests.Response, action: str) -> None:
+    if resp.ok:
+        return
+    detail = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            detail = str(data.get("message") or data.get("reason") or "")
+    except Exception:
+        detail = (resp.text or "").strip()[:200]
+    msg = f"Jupyter Contents API {action} failed (HTTP {resp.status_code})"
+    if detail:
+        msg += f": {_redact_proxy_tokens(detail)}"
+    raise RuntimeError(msg)
+
+
+def _ensure_contents_dirs_sync(
+    url: str,
+    headers: dict[str, str],
+    params: dict[str, str],
+    clean_dir: str,
+) -> None:
+    """Ensure every parent directory segment exists via Jupyter Contents API."""
+    parts = [p for p in clean_dir.split("/") if p]
+    if not parts:
+        return
+    base = url.rstrip("/")
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        # /content always exists on Colab; skip redundant GET/PUT on root content dir
+        if cur == "content":
+            continue
+        api_url = f"{base}/api/contents/{quote(cur, safe='/')}"
+        chk = requests.get(api_url, headers=headers, params={**params, "content": "0"}, timeout=15)
+        if chk.ok:
+            continue
+        if chk.status_code != 404:
+            _raise_for_contents_status(chk, f"stat dir /{cur}")
+        mk = requests.put(api_url, headers=headers, params=params, json={"type": "directory"}, timeout=20)
+        if mk.ok or mk.status_code == 409:
+            continue
+        _raise_for_contents_status(mk, f"mkdir /{cur}")
+
+
 def _clean_rel_path(path: str) -> str:
     norm = posixpath.normpath("/" + (path or "content")).lstrip("/")
     if norm == ".":
@@ -302,6 +354,8 @@ async def upload_vm_file(
     # Prefer SFTP for speed and large uploads
     try:
         async with await ssh_mux.open_sftp(db, endpoint) as sftp:
+            if clean_dir:
+                await sftp.makedirs("/" + clean_dir, exist_ok=True)
             async with sftp.open("/" + target, "wb") as f:
                 await f.write(raw_bytes)
         return {"ok": True, "path": target, "size": len(raw_bytes), "via": "sftp"}
@@ -312,6 +366,8 @@ async def upload_vm_file(
     headers, params = _contents_headers_params(token)
 
     def _put() -> None:
+        if clean_dir:
+            _ensure_contents_dirs_sync(url, headers, params, clean_dir)
         api_url = f"{url.rstrip('/')}/api/contents/{quote(target, safe='/')}"
         payload = {
             "name": safe_name,
@@ -321,7 +377,7 @@ async def upload_vm_file(
             "content": base64.b64encode(raw_bytes).decode("ascii"),
         }
         r = requests.put(api_url, headers=headers, params=params, json=payload, timeout=120)
-        r.raise_for_status()
+        _raise_for_contents_status(r, f"upload /{target}")
 
     await asyncio.to_thread(_put)
     return {"ok": True, "path": target, "size": len(raw_bytes), "via": "contents"}
@@ -338,16 +394,26 @@ async def mkdir_vm_path(db: AsyncSession, endpoint: str, dir_path: str, folder_n
         demo_store.write_file(endpoint, f"{target}/.keep", b"")
         return {"ok": True, "path": target}
 
+    try:
+        async with await ssh_mux.open_sftp(db, endpoint) as sftp:
+            await sftp.makedirs("/" + target, exist_ok=True)
+        return {"ok": True, "path": target, "via": "sftp"}
+    except Exception:
+        pass
+
     _, url, token = await _get_session_proxy(db, endpoint)
     headers, params = _contents_headers_params(token)
 
     def _mk() -> None:
+        if clean_dir:
+            _ensure_contents_dirs_sync(url, headers, params, clean_dir)
         api_url = f"{url.rstrip('/')}/api/contents/{quote(target, safe='/')}"
         r = requests.put(api_url, headers=headers, params=params, json={"type": "directory"}, timeout=20)
-        r.raise_for_status()
+        if not (r.ok or r.status_code == 409):
+            _raise_for_contents_status(r, f"mkdir /{target}")
 
     await asyncio.to_thread(_mk)
-    return {"ok": True, "path": target}
+    return {"ok": True, "path": target, "via": "contents"}
 
 
 async def delete_vm_path(db: AsyncSession, endpoint: str, path: str) -> dict[str, Any]:

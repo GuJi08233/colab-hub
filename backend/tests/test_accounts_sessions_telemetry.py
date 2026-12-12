@@ -79,7 +79,7 @@ async def test_multi_account_sessions_groups_tags_and_telemetry(client):
     assert sess["keep_alive_enabled"] is True
     assert sess["auto_stop_idle_min"] == 0  # mutually exclusive with keep-alive
 
-    # Reject T4 if min_vram_gb=40
+    # Reject T4 if min_vram_gb=40 (424 avoids Cloudflare swallowing JSON 502 responses)
     r_fail = await client.post(
         "/api/v1/sessions",
         json={
@@ -89,7 +89,8 @@ async def test_multi_account_sessions_groups_tags_and_telemetry(client):
             "min_vram_gb": 40,
         },
     )
-    assert r_fail.status_code == 502
+    assert r_fail.status_code == 424
+    assert "min_vram_gb" in r_fail.json()["detail"]
 
     # Filter sessions by group and tag
     r = await client.get("/api/v1/sessions?group=training&tag=lora")

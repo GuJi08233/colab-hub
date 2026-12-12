@@ -393,3 +393,133 @@ async def test_listening_ports_and_forward_public_and_header_token_sharing(clien
         await client.delete(f"/api/v1/forwards/{fwd['id']}")
         echo_srv.close()
         await echo_srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_jobs_run_error_codes_colab_assign_formatting_and_nested_upload(client):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import requests
+    from colab_cli.client import Accelerator, ColabRequestError, PostAssignmentResponse, Shape, Variant
+    from pydantic import TypeAdapter
+
+    from app.config import settings
+    from app.database import get_session_factory
+    from app.services.colab_manager import colab_manager
+    from app.services.vm_ops import upload_vm_file
+
+    demo_store.reset()
+    await client.post("/api/v1/auth/setup", json={"username": "admin", "password": "AdminPassword123!"})
+    await telemetry_poller.poll_once()
+
+    accounts = (await client.get("/api/v1/accounts")).json()
+    acc_id = accounts[0]["id"]
+
+    # 1. Missing local template returns 404 (not 502)
+    r_missing = await client.post(
+        "/api/v1/jobs/run",
+        json={
+            "source_type": "local_template",
+            "source_ref": "nonexistent-template-id",
+            "create_session": {"google_account_id": acc_id, "accelerator": "T4"},
+        },
+    )
+    assert r_missing.status_code == 404
+
+    # 2. Upstream Colab assign failure returns 424 with full JSON detail (never 502 so Cloudflare won't overwrite body)
+    tpl = (
+        await client.post(
+            "/api/v1/templates",
+            json={"name": "GPU Test", "kind": "shell", "content": "echo hi\n"},
+        )
+    ).json()
+    with patch(
+        "app.services.source_fetcher.colab_manager.create_session",
+        new=AsyncMock(side_effect=RuntimeError("Colab temporarily out of T4 capacity (HTTP 503) (outcome=5)")),
+    ):
+        r_dep = await client.post(
+            "/api/v1/jobs/run",
+            json={
+                "source_type": "local_template",
+                "source_ref": tpl["id"],
+                "create_session": {"google_account_id": acc_id, "accelerator": "T4"},
+            },
+        )
+    assert r_dep.status_code == 424
+    assert "out of T4 capacity" in r_dep.json()["detail"]
+
+    # 3. _assign_once_sync surfaces Colab response_body details and ValidationError outcome cleanly
+    fake_resp = MagicMock()
+    fake_resp.status_code = 503
+    fake_client_503 = MagicMock()
+    fake_client_503.assign.side_effect = ColabRequestError(
+        "Failed to issue request POST /tun/m/assign: Service Unavailable",
+        request=MagicMock(),
+        response=fake_resp,
+        response_body=")]}'\n{\"outcome\": 5}",
+    )
+    with pytest.raises(RuntimeError) as exc_503:
+        colab_manager._assign_once_sync(fake_client_503, Variant.GPU, Accelerator.T4, Shape.STANDARD)
+    assert "HTTP 503" in str(exc_503.value)
+    assert "outcome=5" in str(exc_503.value)
+    assert "DENYLISTED" in str(exc_503.value)
+
+    fake_client_outcome = MagicMock()
+
+    def _raise_val(*_a, **_kw):
+        TypeAdapter(PostAssignmentResponse).validate_python({"outcome": 2})
+
+    fake_client_outcome.assign.side_effect = _raise_val
+    with pytest.raises(RuntimeError) as exc_val:
+        colab_manager._assign_once_sync(fake_client_outcome, Variant.GPU, Accelerator.T4, Shape.STANDARD)
+    assert "outcome=2" in str(exc_val.value)
+    assert "T4" in str(exc_val.value)
+
+    # 4. upload_vm_file creates missing nested job directories on Jupyter Contents API fallback
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake_get(url, **_kw):
+        calls.append(("GET", url, None))
+        resp = MagicMock(spec=requests.Response)
+        resp.status_code = 404
+        resp.ok = False
+        return resp
+
+    def _fake_put(url, **kw):
+        calls.append(("PUT", url, kw.get("json")))
+        resp = MagicMock(spec=requests.Response)
+        resp.status_code = 201
+        resp.ok = True
+        return resp
+
+    factory = get_session_factory()
+    old_demo = settings.demo_mode
+    settings.demo_mode = False
+    try:
+        async with factory() as db:
+            with (
+                patch("app.services.vm_ops.ssh_mux.open_sftp", new=AsyncMock(side_effect=RuntimeError("no ssh"))),
+                patch(
+                    "app.services.vm_ops._get_session_proxy",
+                    new=AsyncMock(return_value=(MagicMock(), "https://mock-rt.colab.dev", "secret-proxy-tok")),
+                ),
+                patch("app.services.vm_ops.requests.get", side_effect=_fake_get),
+                patch("app.services.vm_ops.requests.put", side_effect=_fake_put),
+            ):
+                res = await upload_vm_file(
+                    db,
+                    "m-s-demo-a100-01",
+                    "content/colab_hub_jobs/abcd1234",
+                    "Qwen4_部署.sh",
+                    b"echo ok\n",
+                )
+        assert res["ok"] is True
+        assert res["via"] == "contents"
+        # Must create content/colab_hub_jobs and content/colab_hub_jobs/abcd1234 before uploading file
+        put_paths = [(u, (j or {}).get("type")) for m, u, j in calls if m == "PUT"]
+        assert put_paths[0] == ("https://mock-rt.colab.dev/api/contents/content/colab_hub_jobs", "directory")
+        assert put_paths[1] == ("https://mock-rt.colab.dev/api/contents/content/colab_hub_jobs/abcd1234", "directory")
+        assert put_paths[2][1] == "file"
+        assert put_paths[2][0].endswith("/content/colab_hub_jobs/abcd1234/Qwen4_%E9%83%A8%E7%BD%B2.sh")
+    finally:
+        settings.demo_mode = old_demo

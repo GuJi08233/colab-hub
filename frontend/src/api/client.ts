@@ -13,6 +13,9 @@ export async function apiFetch<T = any>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
+  }
   if (
     options.body &&
     !(options.body instanceof FormData) &&
@@ -27,12 +30,26 @@ export async function apiFetch<T = any>(
   });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
-    try {
-      const err = await resp.json();
-      msg = err.detail || err.error || JSON.stringify(err);
-    } catch {
-      const txt = await resp.text().catch(() => "");
-      if (txt) msg = txt.slice(0, 300);
+    const rawText = await resp.text().catch(() => "");
+    if (rawText) {
+      try {
+        const err = JSON.parse(rawText);
+        if (err && typeof err === "object") {
+          msg = err.detail || err.error || err.message || JSON.stringify(err);
+        } else if (err) {
+          msg = String(err);
+        }
+      } catch {
+        const trimmed = rawText.trim();
+        if (/<html[\s>]|<!doctype\s+html/i.test(trimmed)) {
+          const titleMatch = trimmed.match(/<title[^>]*>([^<]+)<\/title>/i);
+          msg = titleMatch
+            ? `HTTP ${resp.status} (${titleMatch[1].trim()})`
+            : `HTTP ${resp.status} (上游网关返回了 HTML 错误页)`;
+        } else {
+          msg = trimmed.slice(0, 300);
+        }
+      }
     }
     throw new ApiError(resp.status, msg);
   }
