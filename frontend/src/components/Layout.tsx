@@ -57,6 +57,11 @@ export function Layout({
             qc.invalidateQueries({ queryKey: ["accounts"] });
           } else if (msg.type === "job.update") {
             qc.invalidateQueries({ queryKey: ["jobs"] });
+          } else if (msg.type === "snipe.update") {
+            qc.invalidateQueries({ queryKey: ["snipe-tasks"] });
+            qc.invalidateQueries({ queryKey: ["sessions"] });
+            qc.invalidateQueries({ queryKey: ["jobs"] });
+            qc.invalidateQueries({ queryKey: ["overview"] });
           }
         } catch {
           // ignore

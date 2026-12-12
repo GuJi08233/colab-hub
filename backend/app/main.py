@@ -20,12 +20,14 @@ from app.routers import files_logs_procs as vmops_router
 from app.routers import forwards as forwards_router
 from app.routers import sessions as sessions_router
 from app.routers import settings as settings_router
+from app.routers import snipe as snipe_router
 from app.routers import sources_jobs as sources_router
 from app.routers import templates as templates_router
 from app.routers import terminal as terminal_router
 from app.routers import users as users_router
 from app.routers import webhooks as webhooks_router
 from app.services import guardrails as _guardrails  # noqa: F401  registers hooks
+from app.services.snipe_service import snipe_manager
 from app.services.ssh_mux import ssh_mux
 from app.services.telemetry import telemetry_poller
 
@@ -35,8 +37,10 @@ async def lifespan(app: FastAPI):
     init_engine()
     await create_all_tables()
     telemetry_poller.start()
+    await snipe_manager.start()
     async with mcp_server.session_manager.run():
         yield
+    await snipe_manager.stop()
     await telemetry_poller.stop()
     await ssh_mux.close_all()
     await dispose_engine()
@@ -73,6 +77,7 @@ def create_app() -> FastAPI:
     app.include_router(users_router.router)
     app.include_router(accounts_router.router)
     app.include_router(sessions_router.router)
+    app.include_router(snipe_router.router)
     app.include_router(terminal_router.router)
     app.include_router(vmops_router.router)
     app.include_router(forwards_router.router)

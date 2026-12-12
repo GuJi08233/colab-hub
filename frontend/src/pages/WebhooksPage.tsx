@@ -18,6 +18,8 @@ export function WebhooksPage() {
     "account.low_balance",
     "session.anomaly",
     "session.guard_stop",
+    "snipe.succeeded",
+    "snipe.failed",
   ]);
   const [deliveriesModal, setDeliveriesModal] = useState<{ wh: WebhookItem; items: any[] } | null>(null);
 
@@ -34,6 +36,8 @@ export function WebhooksPage() {
     "session.guard_stop",
     "session.started",
     "session.stopped",
+    "snipe.succeeded",
+    "snipe.failed",
   ];
 
   const toggleEvent = (ev: string) =>

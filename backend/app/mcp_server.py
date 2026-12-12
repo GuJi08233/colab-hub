@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.database import get_session_factory
-from app.models import CodeTemplate, GoogleAccount, PortForward, SessionMeta
+from app.models import CodeTemplate, GoogleAccount, PortForward, SessionMeta, SnipeTask
 from app.routers.sessions import serialize_session
 from app.routers.templates import normalize_template_content, serialize_template
 from app.security import (
@@ -23,7 +23,9 @@ from app.security import (
     resolve_principal_from_token_or_cookie,
 )
 from app.services.colab_manager import colab_manager
+from app.services.colab_notebook import publish_template_to_colab, save_template_to_mounted_drive
 from app.services.runtime_exec import runtime_executor
+from app.services.snipe_service import ACTIVE_STATUSES, serialize_snipe_task, snipe_manager
 from app.services.source_fetcher import fetch_source_preview, launch_reuse_job
 from app.services.ssh_mux import ssh_mux
 from app.services.telemetry import build_analytics_overview, telemetry_poller
@@ -41,9 +43,10 @@ current_mcp_principal: ContextVar[AuthPrincipal | None] = ContextVar("current_mc
 mcp_server = MCPServer(
     name="Colab Hub",
     instructions=(
-        "Manage multi-account Google Colab GPU/TPU runtimes, check CU balance & spend analytics, "
-        "execute Python/Shell code, inspect VM files/logs/processes/listening ports, manage port forwards (including public or header-token sharing) and cost guardrails, "
-        "create/manage local reusable Notebook/Python/Shell templates, and run local or GitHub/Drive templates on demand."
+        "Manage multi-account Google Colab GPU/TPU runtimes, queue safe background GPU auto-sniping across multiple accounts/accelerators, "
+        "check CU balance & spend analytics, execute Python/Shell code, inspect VM files/logs/processes/listening ports, "
+        "manage port forwards (including public or header-token sharing) and cost guardrails, create/manage local reusable Notebook/Python/Shell templates, "
+        "publish templates directly as real Google Colab notebooks in Google Drive, and run local or GitHub/Drive templates on demand."
     ),
 )
 
@@ -741,6 +744,209 @@ async def mcp_run_template(
         setup_script_ref=setup_script_ref,
         parameters_json=parameters_json,
     )
+
+
+@mcp_server.tool(
+    name="publish_template_to_colab",
+    description=(
+        "Create or update a real Google Colab Notebook (.ipynb) in a Google account's Google Drive directly from a local template "
+        "(converts Python/Shell templates to valid notebooks automatically) and returns the persistent https://colab.research.google.com/drive/<file_id> URL."
+    ),
+)
+async def mcp_publish_template_to_colab(
+    template_id: str,
+    google_account_id: str,
+    folder_name: str = "Colab Hub",
+    filename: str | None = None,
+    force_new: bool = False,
+) -> dict[str, Any]:
+    p = _require_write_scope()
+    factory = get_session_factory()
+    async with factory() as db:
+        try:
+            res = await publish_template_to_colab(
+                db,
+                template_id=template_id,
+                google_account_id=google_account_id,
+                folder_name=folder_name,
+                filename=filename,
+                force_new=force_new,
+            )
+            await record_audit(
+                db,
+                action="template.publish_colab",
+                principal=p,
+                actor_type="mcp",
+                target_type="template",
+                target_id=template_id,
+                details={
+                    "google_account_id": google_account_id,
+                    "file_id": res["file_id"],
+                    "updated": res["updated"],
+                },
+            )
+            return res
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
+
+
+@mcp_server.tool(
+    name="save_template_to_mounted_drive",
+    description="Write a local template as a .ipynb Colab notebook into a mounted Google Drive folder (default content/drive/MyDrive/Colab Notebooks) on an active session.",
+)
+async def mcp_save_template_to_mounted_drive(
+    template_id: str,
+    endpoint: str,
+    dir_path: str = "content/drive/MyDrive/Colab Notebooks",
+    filename: str | None = None,
+) -> dict[str, Any]:
+    p = _require_write_scope()
+    factory = get_session_factory()
+    async with factory() as db:
+        try:
+            res = await save_template_to_mounted_drive(
+                db,
+                template_id=template_id,
+                endpoint=endpoint,
+                dir_path=dir_path,
+                filename=filename,
+            )
+            await record_audit(
+                db,
+                action="template.save_mounted_drive",
+                principal=p,
+                actor_type="mcp",
+                target_type="template",
+                target_id=template_id,
+                details={"endpoint": endpoint, "path": res["path"]},
+            )
+            return res
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
+
+
+@mcp_server.tool(
+    name="list_snipe_tasks",
+    description="List active or recent background GPU/TPU auto-sniping queue tasks.",
+)
+async def mcp_list_snipe_tasks(
+    include_finished: bool = True,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    factory = get_session_factory()
+    async with factory() as db:
+        stmt = select(SnipeTask).order_by(desc(SnipeTask.created_at)).limit(max(1, min(limit, 100)))
+        if not include_finished:
+            stmt = stmt.where(SnipeTask.status.in_(ACTIVE_STATUSES))
+        rows = (await db.execute(stmt)).scalars().all()
+        acc_map = {a.id: a.email for a in (await db.execute(select(GoogleAccount))).scalars().all()}
+        return [serialize_snipe_task(r, acc_map) for r in rows]
+
+
+@mcp_server.tool(
+    name="create_snipe_task",
+    description=(
+        "Queue a safe background auto-snipe task that rotates across one or more Google accounts and hardware accelerators "
+        "(e.g. ['T4', 'L4']) when Colab returns HTTP 503 (outcome=2). Auto-skips restricted/denylisted (outcome=5) accounts, "
+        "applies rate-limit backoff, sends Webhook notifications, and optionally runs a local template automatically once acquired."
+    ),
+)
+async def mcp_create_snipe_task(
+    account_ids: list[str],
+    accelerators: list[str] | None = None,
+    name: str = "",
+    alias: str = "",
+    high_mem: bool = False,
+    min_vram_gb: int = 0,
+    group_name: str = "default",
+    tags: list[str] | None = None,
+    keep_alive_enabled: bool = False,
+    auto_stop_idle_min: int | None = None,
+    max_runtime_min: int | None = None,
+    spend_cap_cu: float | None = None,
+    interval_sec: int = 45,
+    max_attempts: int = 60,
+    max_wait_min: int = 120,
+    auto_template_id: str | None = None,
+    parameters_json: str = "{}",
+) -> dict[str, Any]:
+    p = _require_write_scope()
+    auto_job_cfg = None
+    if auto_template_id:
+        try:
+            params = json.loads(parameters_json) if parameters_json else {}
+        except Exception as exc:
+            raise ToolError(f"Invalid parameters_json: {exc}") from exc
+        auto_job_cfg = {
+            "source_type": "local_template",
+            "source_ref": auto_template_id,
+            "parameters": params if isinstance(params, dict) else {},
+        }
+
+    factory = get_session_factory()
+    async with factory() as db:
+        try:
+            task = await snipe_manager.create_task(
+                db,
+                account_ids=account_ids,
+                accelerators=accelerators or ["T4"],
+                name=name,
+                alias=alias,
+                high_mem=high_mem,
+                min_vram_gb=min_vram_gb,
+                group_name=group_name,
+                tags=tags,
+                keep_alive_enabled=keep_alive_enabled,
+                auto_stop_idle_min=auto_stop_idle_min,
+                max_runtime_min=max_runtime_min,
+                spend_cap_cu=spend_cap_cu,
+                interval_sec=interval_sec,
+                max_attempts=max_attempts,
+                max_wait_min=max_wait_min,
+                auto_job_config=auto_job_cfg,
+                owner_user_id=p.user.id if p else None,
+            )
+            await record_audit(
+                db,
+                action="snipe.create",
+                principal=p,
+                actor_type="mcp",
+                target_type="snipe_task",
+                target_id=task.id,
+                details={
+                    "account_ids": task.account_ids,
+                    "accelerators": task.accelerators,
+                    "interval_sec": task.interval_sec,
+                },
+            )
+            acc_map = {a.id: a.email for a in (await db.execute(select(GoogleAccount))).scalars().all()}
+            return serialize_snipe_task(task, acc_map)
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
+
+
+@mcp_server.tool(
+    name="cancel_snipe_task",
+    description="Cancel an active background GPU/TPU auto-snipe task by ID.",
+)
+async def mcp_cancel_snipe_task(task_id: str) -> dict[str, Any]:
+    p = _require_write_scope()
+    factory = get_session_factory()
+    async with factory() as db:
+        try:
+            task = await snipe_manager.cancel_task(db, task_id)
+            await record_audit(
+                db,
+                action="snipe.cancel",
+                principal=p,
+                actor_type="mcp",
+                target_type="snipe_task",
+                target_id=task_id,
+            )
+            acc_map = {a.id: a.email for a in (await db.execute(select(GoogleAccount))).scalars().all()}
+            return serialize_snipe_task(task, acc_map)
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
 
 
 class MCPAuthMiddleware:

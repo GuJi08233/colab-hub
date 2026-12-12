@@ -71,6 +71,9 @@ def _migrate_existing_columns(sync_conn) -> None:
             ("auth_token_prefix", "VARCHAR(32)"),
             ("encrypted_auth_token", "TEXT"),
         ],
+        "code_templates": [
+            ("colab_links", "TEXT NOT NULL DEFAULT '{}'"),
+        ],
     }
     for table, cols in migrations.items():
         existing = {row[1] for row in sync_conn.execute(text(f"PRAGMA table_info({table})")).fetchall()}

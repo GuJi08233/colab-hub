@@ -71,6 +71,7 @@ export function statusTone(status: string): "emerald" | "amber" | "rose" | "slat
     case "running":
     case "active":
     case "completed":
+    case "succeeded":
       return "emerald";
     case "idle":
     case "stopping":

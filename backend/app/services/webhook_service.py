@@ -29,6 +29,8 @@ SUPPORTED_EVENTS = [
     "session.guard_stop",
     "session.started",
     "session.stopped",
+    "snipe.succeeded",
+    "snipe.failed",
     "webhook.test",
 ]
 

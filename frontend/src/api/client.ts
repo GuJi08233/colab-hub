@@ -192,6 +192,18 @@ export interface NotebookCellItem {
   source: string;
 }
 
+export interface ColabNotebookLink {
+  account_id: string;
+  account_email: string;
+  file_id: string;
+  filename: string;
+  folder_id?: string | null;
+  folder_name?: string;
+  colab_url: string;
+  drive_web_url?: string;
+  synced_at?: string | null;
+}
+
 export interface CodeTemplateItem {
   id: string;
   name: string;
@@ -201,6 +213,7 @@ export interface CodeTemplateItem {
   tags: string[];
   setup_script_ref?: string | null;
   default_parameters: Record<string, any>;
+  colab_links?: Record<string, ColabNotebookLink>;
   source_origin: "manual" | "mcp" | "imported" | "upload" | string;
   size: number;
   cell_count?: number | null;
@@ -213,6 +226,53 @@ export interface CodeTemplateItem {
   };
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface SnipeTaskItem {
+  id: string;
+  name: string;
+  account_ids: string[];
+  account_emails: string[];
+  accelerators: string[];
+  skipped_account_ids: string[];
+  skipped_reasons: Record<string, string>;
+  alias: string;
+  high_mem: boolean;
+  min_vram_gb: number;
+  group_name: string;
+  tags: string[];
+  notes: string;
+  keep_alive_enabled: boolean;
+  keep_alive_interval_min?: number | null;
+  auto_stop_idle_min?: number | null;
+  max_runtime_min?: number | null;
+  spend_cap_cu?: number | null;
+  interval_sec: number;
+  max_attempts: number;
+  max_wait_min: number;
+  auto_job_config?: {
+    source_type: string;
+    source_ref: string;
+    parameters?: Record<string, any>;
+  } | null;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "expired";
+  attempts_made: number;
+  next_attempt_at?: string | null;
+  last_attempt_at?: string | null;
+  last_error?: string | null;
+  last_tried_account_id?: string | null;
+  last_tried_account_email?: string | null;
+  last_tried_accelerator?: string | null;
+  acquired_endpoint?: string | null;
+  acquired_account_id?: string | null;
+  acquired_account_email?: string | null;
+  acquired_accelerator?: string | null;
+  acquired_colab_url?: string | null;
+  triggered_job_id?: string | null;
+  created_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  expires_at?: string | null;
 }
 
 export interface JobRunItem {

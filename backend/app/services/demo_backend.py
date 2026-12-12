@@ -42,6 +42,8 @@ class DemoColabStore:
     def reset(self) -> None:
         now = datetime.now(timezone.utc)
         self._tick = 0
+        self.drive_notebooks: dict[str, dict[str, Any]] = {}
+        self.assign_failures: dict[tuple[str, str], list[str]] = {}
         self.accounts: dict[str, dict[str, Any]] = {
             "researcher@example.com": {
                 "email": "researcher@example.com",
@@ -204,6 +206,11 @@ class DemoColabStore:
         variant: str = "DEFAULT",
         machine_shape: str = "STANDARD",
     ) -> dict[str, Any]:
+        acc_key = accelerator.upper()
+        for key in ((email, acc_key), (email, "*")):
+            q = self.assign_failures.get(key)
+            if q:
+                raise RuntimeError(q.pop(0))
         now = datetime.now(timezone.utc)
         ep = f"m-s-demo-{accelerator.lower()}-{uuid.uuid4().hex[:6]}"
         vram_map = {
@@ -453,6 +460,40 @@ class DemoColabStore:
             lines = [ln for ln in code.strip().splitlines() if ln.strip()]
             text += f">>> {lines[0] if lines else ''}\nOK ({time.strftime('%H:%M:%S')})\n"
         return [{"output_type": "stream", "name": "stdout", "text": text}]
+
+
+    def upsert_drive_notebook(
+        self,
+        email: str,
+        *,
+        filename: str,
+        content: bytes,
+        folder_name: str = "Colab Hub",
+        existing_file_id: str | None = None,
+    ) -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        updated = False
+        if existing_file_id and existing_file_id in self.drive_notebooks:
+            file_id = existing_file_id
+            updated = True
+        else:
+            file_id = f"demo-colab-{uuid.uuid4().hex[:12]}"
+        folder_id = f"demo-folder-{abs(hash((email, folder_name))) % 100000:05d}" if folder_name else None
+        record = {
+            "account_email": email,
+            "file_id": file_id,
+            "filename": filename,
+            "folder_id": folder_id,
+            "folder_name": folder_name,
+            "size": len(content),
+            "content": content,
+            "colab_url": f"https://colab.research.google.com/drive/{file_id}",
+            "drive_web_url": f"https://drive.google.com/file/d/{file_id}/view",
+            "synced_at": now_iso,
+            "updated": updated,
+        }
+        self.drive_notebooks[file_id] = record
+        return {k: v for k, v in record.items() if k != "content"}
 
 
 demo_store = DemoColabStore()

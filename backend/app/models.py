@@ -282,12 +282,64 @@ class CodeTemplate(Base):
     tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     setup_script_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     default_parameters: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    colab_links: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     source_origin: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")  # manual | mcp | imported | upload
     created_by_user_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SnipeTask(Base):
+    __tablename__ = "snipe_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    account_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    accelerators: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=lambda: ["T4"])
+    skipped_account_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    skipped_reasons: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+    alias: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    high_mem: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    min_vram_gb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    group_name: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    keep_alive_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    keep_alive_interval_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    auto_stop_idle_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_runtime_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    spend_cap_cu: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    interval_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=45)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    max_wait_min: Mapped[int] = mapped_column(Integer, nullable=False, default=120)
+
+    auto_job_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # queued | running | succeeded | failed | cancelled | expired
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued", index=True)
+    attempts_made: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_tried_account_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    last_tried_accelerator: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    acquired_endpoint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    acquired_account_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    acquired_accelerator: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    triggered_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SystemSetting(Base):

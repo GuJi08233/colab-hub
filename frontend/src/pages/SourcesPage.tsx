@@ -4,7 +4,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookmarkPlus,
   BookOpen,
+  CloudUpload,
+  Copy,
+  Download,
   Edit3,
+  ExternalLink,
   FileCode2,
   Folder,
   GitBranch,
@@ -16,10 +20,12 @@ import {
   Search,
   Trash2,
   Upload,
+  Zap,
 } from "lucide-react";
 import {
   apiFetch,
   CodeTemplateItem,
+  ColabNotebookLink,
   GoogleAccount,
   JobRunItem,
   SessionItem,
@@ -84,6 +90,27 @@ export function SourcesPage() {
   const [setupRef, setSetupRef] = useState("");
   const [paramsJson, setParamsJson] = useState("{}");
   const [launching, setLaunching] = useState(false);
+  const [reuseErr, setReuseErr] = useState("");
+  const [reuseNotice, setReuseNotice] = useState("");
+  const [reuseAutoSnipe, setReuseAutoSnipe] = useState(false);
+  const [reuseSnipeAccIds, setReuseSnipeAccIds] = useState<string[]>([]);
+  const [reuseFallbackGpu, setReuseFallbackGpu] = useState("");
+  const [reuseIntervalSec, setReuseIntervalSec] = useState(45);
+  const [reuseMaxWaitMin, setReuseMaxWaitMin] = useState(120);
+
+  // Publish to Google Colab Notebook modal state
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [publishTpl, setPublishTpl] = useState<CodeTemplateItem | null>(null);
+  const [publishMode, setPublishMode] = useState<"drive_api" | "mounted_drive">("drive_api");
+  const [pubAccId, setPubAccId] = useState("");
+  const [pubFolder, setPubFolder] = useState("Colab Hub");
+  const [pubFilename, setPubFilename] = useState("");
+  const [pubForceNew, setPubForceNew] = useState(false);
+  const [pubEndpoint, setPubEndpoint] = useState("");
+  const [pubMountedDir, setPubMountedDir] = useState("content/drive/MyDrive/Colab Notebooks");
+  const [publishing, setPublishing] = useState(false);
+  const [publishErr, setPublishErr] = useState("");
+  const [publishResult, setPublishResult] = useState<any>(null);
 
   const { data: accounts = [] } = useQuery<GoogleAccount[]>({
     queryKey: ["accounts"],
@@ -110,13 +137,16 @@ export function SourcesPage() {
 
   useEffect(() => {
     if (!newAccId && accounts.length > 0) setNewAccId(accounts[0].id);
-  }, [accounts, newAccId]);
+    if (!pubAccId && accounts.length > 0) setPubAccId(accounts[0].id);
+    if (reuseSnipeAccIds.length === 0 && accounts.length > 0) setReuseSnipeAccIds([accounts[0].id]);
+  }, [accounts, newAccId, pubAccId, reuseSnipeAccIds.length]);
 
   useEffect(() => {
     if (!driveSession && sessions.length > 0) setDriveSession(sessions[0].endpoint);
     if (!targetEp && sessions.length > 0) setTargetEp(sessions[0].endpoint);
+    if (!pubEndpoint && sessions.length > 0) setPubEndpoint(sessions[0].endpoint);
     if (sessions.length === 0 && targetMode === "existing") setTargetMode("new");
-  }, [sessions, driveSession, targetEp, targetMode]);
+  }, [sessions, driveSession, targetEp, pubEndpoint, targetMode]);
 
   const applyPreviewParams = (data: any) => {
     if (data.setup_script_ref) {
@@ -333,49 +363,153 @@ export function SourcesPage() {
     }
   };
 
-  const handleReuseRun = async () => {
+  const openPublishModal = (tpl: CodeTemplateItem) => {
+    setPublishTpl(tpl);
+    setPublishMode("drive_api");
+    setPubFilename(tpl.filename.replace(/\.(py|sh|bash|txt)$/i, ".ipynb"));
+    setPubForceNew(false);
+    setPublishErr("");
+    setPublishResult(null);
+    if (!pubAccId && accounts.length > 0) setPubAccId(accounts[0].id);
+    if (!pubEndpoint && sessions.length > 0) setPubEndpoint(sessions[0].endpoint);
+    setPublishOpen(true);
+  };
+
+  const handlePublishColab = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!publishTpl) return;
+    setPublishing(true);
+    setPublishErr("");
+    setPublishResult(null);
+    try {
+      if (publishMode === "drive_api") {
+        const res = await apiFetch(`/api/v1/templates/${encodeURIComponent(publishTpl.id)}/publish-colab`, {
+          method: "POST",
+          body: JSON.stringify({
+            google_account_id: pubAccId,
+            folder_name: pubFolder.trim(),
+            filename: pubFilename.trim() || null,
+            force_new: pubForceNew,
+          }),
+        });
+        setPublishResult({ mode: "drive_api", ...res });
+        refetchTemplates();
+        qc.invalidateQueries({ queryKey: ["templates"] });
+        if (preview?.source_type === "local_template" && preview?.template_id === publishTpl.id) {
+          void loadLocalTemplatePreview(publishTpl.id);
+        }
+        // Keep publishTpl colab_links in sync inside modal
+        setPublishTpl((prev) =>
+          prev
+            ? {
+                ...prev,
+                colab_links: {
+                  ...(prev.colab_links || {}),
+                  [res.account_id]: res,
+                },
+              }
+            : prev
+        );
+      } else {
+        const res = await apiFetch(`/api/v1/templates/${encodeURIComponent(publishTpl.id)}/save-mounted-drive`, {
+          method: "POST",
+          body: JSON.stringify({
+            endpoint: pubEndpoint,
+            dir_path: pubMountedDir.trim() || "content/drive/MyDrive/Colab Notebooks",
+            filename: pubFilename.trim() || null,
+          }),
+        });
+        setPublishResult({ mode: "mounted_drive", ...res });
+      }
+    } catch (ex: any) {
+      setPublishErr(ex.message || "创建 Colab 笔记本失败");
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleReuseRun = async (forceSnipe = false) => {
     if (!preview) return;
+    setReuseErr("");
+    setReuseNotice("");
     let parsedParams: Record<string, any> = {};
     try {
       parsedParams = paramsJson.trim() ? JSON.parse(paramsJson) : {};
     } catch {
-      alert("参数 JSON 格式不正确");
+      setReuseErr("参数 JSON 格式不正确");
       return;
     }
+    const useSnipe = targetMode === "new" && (forceSnipe || reuseAutoSnipe);
     setLaunching(true);
     try {
-      await apiFetch("/api/v1/jobs/run", {
-        method: "POST",
-        body: JSON.stringify({
-          source_type: preview.source_type,
-          source_ref: preview.source_ref,
-          source_endpoint: preview.endpoint || driveSession || null,
-          target_endpoint: targetMode === "existing" ? targetEp : null,
-          create_session:
-            targetMode === "new"
-              ? {
-                  google_account_id: newAccId,
-                  accelerator: newGpu,
-                  group_name: newGroup,
-                  tags: ["reuse", preview.kind],
-                }
-              : null,
-          setup_script_type: setupRef.trim()
-            ? setupRef.trim().startsWith("http")
-              ? "github"
-              : preview.source_type === "local_template"
-              ? "drive_mount"
-              : preview.source_type
-            : null,
-          setup_script_ref: setupRef.trim() || null,
-          parameters: parsedParams,
-        }),
-      });
-      qc.invalidateQueries({ queryKey: ["jobs"] });
-      qc.invalidateQueries({ queryKey: ["sessions"] });
-      alert("模板任务已派发执行！");
+      const setupScriptType = setupRef.trim()
+        ? setupRef.trim().startsWith("http")
+          ? "github"
+          : preview.source_type === "local_template"
+          ? "drive_mount"
+          : preview.source_type
+        : null;
+
+      if (useSnipe) {
+        const accList = reuseSnipeAccIds.length > 0 ? reuseSnipeAccIds : newAccId ? [newAccId] : [];
+        if (accList.length === 0) {
+          setReuseErr("请至少选择一个候选 Google 账号");
+          return;
+        }
+        const accelList = [newGpu];
+        if (reuseFallbackGpu && reuseFallbackGpu !== newGpu) {
+          accelList.push(reuseFallbackGpu);
+        }
+        const task = await apiFetch("/api/v1/snipe-tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            name: `模板抢卡 · ${preview.name || preview.filename || "job"}`,
+            account_ids: accList,
+            accelerators: accelList,
+            group_name: newGroup || "jobs",
+            tags: ["reuse", "snipe", preview.kind],
+            interval_sec: Number(reuseIntervalSec) || 45,
+            max_wait_min: Number(reuseMaxWaitMin) || 120,
+            auto_job: {
+              source_type: preview.source_type,
+              source_ref: preview.source_ref,
+              source_endpoint: preview.endpoint || driveSession || null,
+              setup_script_type: setupScriptType,
+              setup_script_ref: setupRef.trim() || null,
+              parameters: parsedParams,
+            },
+          }),
+        });
+        qc.invalidateQueries({ queryKey: ["snipe-tasks"] });
+        setReuseNotice(`已加入后台自动抢卡队列（${accelList.join(" → ")}，任务 ${task.id.slice(0, 8)}），抢到后将自动启动并执行模板。`);
+      } else {
+        await apiFetch("/api/v1/jobs/run", {
+          method: "POST",
+          body: JSON.stringify({
+            source_type: preview.source_type,
+            source_ref: preview.source_ref,
+            source_endpoint: preview.endpoint || driveSession || null,
+            target_endpoint: targetMode === "existing" ? targetEp : null,
+            create_session:
+              targetMode === "new"
+                ? {
+                    google_account_id: newAccId,
+                    accelerator: newGpu,
+                    group_name: newGroup,
+                    tags: ["reuse", preview.kind],
+                  }
+                : null,
+            setup_script_type: setupScriptType,
+            setup_script_ref: setupRef.trim() || null,
+            parameters: parsedParams,
+          }),
+        });
+        qc.invalidateQueries({ queryKey: ["jobs"] });
+        qc.invalidateQueries({ queryKey: ["sessions"] });
+        setReuseNotice("模板任务已派发执行！");
+      }
     } catch (e: any) {
-      alert(e.message);
+      setReuseErr(e.message || "派发失败");
     } finally {
       setLaunching(false);
     }
@@ -502,6 +636,23 @@ export function SourcesPage() {
                       {tpl.description && (
                         <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">{tpl.description}</p>
                       )}
+                      {tpl.colab_links && Object.keys(tpl.colab_links).length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-1" onClick={(e) => e.stopPropagation()}>
+                          {Object.values(tpl.colab_links).map((link: ColabNotebookLink) => (
+                            <a
+                              key={link.account_id}
+                              href={link.colab_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              title={`打开 Colab 笔记本 (${link.account_email} · ${link.folder_name || "MyDrive"})`}
+                              className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                            >
+                              <ExternalLink className="h-2.5 w-2.5" />
+                              Colab ({link.account_email.split("@")[0]})
+                            </a>
+                          ))}
+                        </div>
+                      )}
                       <div className="mt-2 flex items-center justify-between gap-1">
                         <div className="flex flex-wrap gap-1">
                           {(tpl.tags || []).slice(0, 3).map((tg) => (
@@ -511,6 +662,21 @@ export function SourcesPage() {
                           ))}
                         </div>
                         <div className="flex gap-1 opacity-80 group-hover:opacity-100" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => openPublishModal(tpl)}
+                            title="创建/同步到 Google Colab 笔记本"
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300 cursor-pointer"
+                          >
+                            <CloudUpload className="h-3.5 w-3.5" />
+                          </button>
+                          <a
+                            href={`/api/v1/templates/${encodeURIComponent(tpl.id)}/download?as_notebook=true`}
+                            title="下载为 .ipynb 笔记本"
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </a>
                           <button
                             type="button"
                             onClick={() => void openEditModal(tpl.id)}
@@ -704,9 +870,39 @@ export function SourcesPage() {
                 <Badge tone="indigo">{preview.kind}</Badge>
                 <Badge>{preview.filename}</Badge>
                 {preview.source_type === "local_template" ? (
-                  <Button size="sm" variant="secondary" onClick={() => void openEditModal(preview.template_id)}>
-                    <Edit3 className="h-3 w-3" /> 编辑
-                  </Button>
+                  <>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        const found = templates.find((t) => t.id === preview.template_id);
+                        openPublishModal(
+                          found || {
+                            id: preview.template_id,
+                            name: preview.name || preview.filename,
+                            description: preview.description || "",
+                            kind: preview.kind,
+                            filename: preview.filename,
+                            tags: [],
+                            default_parameters: preview.default_parameters || {},
+                            colab_links: preview.colab_links || {},
+                            source_origin: "manual",
+                            size: preview.size || 0,
+                          }
+                        );
+                      }}
+                    >
+                      <CloudUpload className="h-3.5 w-3.5" /> 创建/同步到 Colab
+                    </Button>
+                    <a
+                      href={`/api/v1/templates/${encodeURIComponent(preview.template_id)}/download?as_notebook=true`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Download className="h-3 w-3" /> 下载 .ipynb
+                    </a>
+                    <Button size="sm" variant="secondary" onClick={() => void openEditModal(preview.template_id)}>
+                      <Edit3 className="h-3 w-3" /> 编辑
+                    </Button>
+                  </>
                 ) : (
                   <Button
                     size="sm"
@@ -720,6 +916,25 @@ export function SourcesPage() {
               </div>
             )}
           </div>
+          {preview?.source_type === "local_template" &&
+            preview.colab_links &&
+            Object.keys(preview.colab_links).length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs">
+                <span className="font-medium text-emerald-300">已创建的 Colab 笔记本：</span>
+                {(Object.values(preview.colab_links) as ColabNotebookLink[]).map((link) => (
+                  <a
+                    key={link.account_id}
+                    href={link.colab_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded bg-emerald-600/30 px-2 py-0.5 text-emerald-200 hover:bg-emerald-600/50"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    {link.filename} ({link.account_email})
+                  </a>
+                ))}
+              </div>
+            )}
           {!preview ? (
             <div className="flex h-80 items-center justify-center text-xs text-slate-500">
               从左侧选择本地模板、Notebook 或外部脚本即时预览
@@ -767,44 +982,138 @@ export function SourcesPage() {
 
           {targetMode === "new" ? (
             <div className="space-y-2">
-              <div>
-                <label className="mb-1 block text-slate-400">目标账号</label>
-                <select
-                  value={newAccId}
-                  onChange={(e) => setNewAccId(e.target.value)}
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.email}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="mb-1 block text-slate-400">硬件</label>
-                  <select
-                    value={newGpu}
-                    onChange={(e) => setNewGpu(e.target.value)}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
-                  >
-                    <option value="NONE">CPU</option>
-                    <option value="T4">T4</option>
-                    <option value="L4">L4</option>
-                    <option value="A100">A100</option>
-                    <option value="H100">H100</option>
-                  </select>
+              <label className="flex items-center gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-2 text-indigo-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={reuseAutoSnipe}
+                  onChange={(e) => setReuseAutoSnipe(e.target.checked)}
+                />
+                <Zap className="h-3.5 w-3.5 text-amber-400" />
+                <span>库存不足自动排队抢卡（抢到后自动跑模板）</span>
+              </label>
+
+              {reuseAutoSnipe ? (
+                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">候选 Google 账号（可多选轮询）</label>
+                    <div className="max-h-24 space-y-1 overflow-y-auto">
+                      {accounts.map((a) => (
+                        <label key={a.id} className="flex items-center gap-1.5 text-[11px] text-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={reuseSnipeAccIds.includes(a.id)}
+                            onChange={(e) =>
+                              setReuseSnipeAccIds((prev) =>
+                                e.target.checked ? [...prev, a.id] : prev.filter((id) => id !== a.id)
+                              )
+                            }
+                          />
+                          <span className="truncate">{a.email}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">首选硬件</label>
+                      <select
+                        value={newGpu}
+                        onChange={(e) => setNewGpu(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                      >
+                        <option value="T4">T4</option>
+                        <option value="L4">L4</option>
+                        <option value="G4">G4</option>
+                        <option value="A100">A100</option>
+                        <option value="H100">H100</option>
+                        <option value="V5E1">TPU v5e-1</option>
+                        <option value="NONE">CPU</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">备选硬件（可选）</label>
+                      <select
+                        value={reuseFallbackGpu}
+                        onChange={(e) => setReuseFallbackGpu(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                      >
+                        <option value="">仅盯首选</option>
+                        <option value="T4">T4</option>
+                        <option value="L4">L4</option>
+                        <option value="G4">G4</option>
+                        <option value="A100">A100</option>
+                        <option value="V5E1">TPU v5e-1</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">间隔秒数（≥15）</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={3600}
+                        value={reuseIntervalSec}
+                        onChange={(e) => setReuseIntervalSec(Number(e.target.value))}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">最长等待（分）</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={reuseMaxWaitMin}
+                        onChange={(e) => setReuseMaxWaitMin(Number(e.target.value))}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-slate-400">分组</label>
-                  <input
-                    value={newGroup}
-                    onChange={(e) => setNewGroup(e.target.value)}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
-                  />
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="mb-1 block text-slate-400">目标账号</label>
+                    <select
+                      value={newAccId}
+                      onChange={(e) => setNewAccId(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                    >
+                      {accounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.email}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-slate-400">硬件</label>
+                      <select
+                        value={newGpu}
+                        onChange={(e) => setNewGpu(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                      >
+                        <option value="NONE">CPU</option>
+                        <option value="T4">T4</option>
+                        <option value="L4">L4</option>
+                        <option value="G4">G4</option>
+                        <option value="A100">A100</option>
+                        <option value="H100">H100</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">分组</label>
+                      <input
+                        value={newGroup}
+                        onChange={(e) => setNewGroup(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div>
@@ -843,8 +1152,51 @@ export function SourcesPage() {
             />
           </div>
 
-          <Button className="w-full" disabled={!preview || launching} onClick={handleReuseRun}>
-            <Play className="h-4 w-4" /> {launching ? "派发中..." : "一键复用并运行"}
+          {reuseErr && (
+            <div className="space-y-2 rounded-lg bg-rose-500/15 p-2.5 text-rose-300">
+              <div>{reuseErr}</div>
+              {targetMode === "new" &&
+                !reuseAutoSnipe &&
+                /503|outcome=2|out of|429|配额|capacity|restricted/i.test(reuseErr) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-full"
+                    onClick={() => {
+                      setReuseAutoSnipe(true);
+                      if (newAccId && !reuseSnipeAccIds.includes(newAccId)) {
+                        setReuseSnipeAccIds([newAccId]);
+                      }
+                      void handleReuseRun(true);
+                    }}
+                  >
+                    <Zap className="h-3.5 w-3.5 text-amber-400" /> 转入后台自动抢卡并运行
+                  </Button>
+                )}
+            </div>
+          )}
+
+          {reuseNotice && (
+            <div className="space-y-1 rounded-lg bg-emerald-500/15 p-2.5 text-emerald-300">
+              <div>{reuseNotice}</div>
+              {reuseAutoSnipe && (
+                <Link to="/sessions" className="inline-block text-indigo-300 underline">
+                  前往会话中心查看抢卡进度 →
+                </Link>
+              )}
+            </div>
+          )}
+
+          <Button className="w-full" disabled={!preview || launching} onClick={() => void handleReuseRun(false)}>
+            {targetMode === "new" && reuseAutoSnipe ? (
+              <>
+                <Zap className="h-4 w-4" /> {launching ? "提交队列中..." : "加入自动抢卡并运行"}
+              </>
+            ) : (
+              <>
+                <Play className="h-4 w-4" /> {launching ? "派发中..." : "一键复用并运行"}
+              </>
+            )}
           </Button>
         </Card>
       </div>
@@ -919,6 +1271,270 @@ export function SourcesPage() {
           </table>
         </div>
       </Card>
+
+      {/* Publish Template to Google Colab Notebook Modal */}
+      <Modal
+        open={publishOpen}
+        title={`创建 / 同步为 Google Colab 笔记本 · ${publishTpl?.name || ""}`}
+        onClose={() => setPublishOpen(false)}
+        maxWidth="max-w-xl"
+      >
+        {publishTpl && (
+          <form onSubmit={handlePublishColab} className="space-y-4 text-xs">
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant={publishMode === "drive_api" ? "primary" : "secondary"}
+                onClick={() => {
+                  setPublishMode("drive_api");
+                  setPublishErr("");
+                  setPublishResult(null);
+                }}
+              >
+                <CloudUpload className="h-3.5 w-3.5" /> 直连 Drive API（免开机，推荐）
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={publishMode === "mounted_drive" ? "primary" : "secondary"}
+                onClick={() => {
+                  setPublishMode("mounted_drive");
+                  setPublishErr("");
+                  setPublishResult(null);
+                }}
+              >
+                <HardDrive className="h-3.5 w-3.5" /> 写入已挂载 Drive 目录
+              </Button>
+            </div>
+
+            {publishMode === "drive_api" ? (
+              <div className="space-y-3">
+                <p className="text-slate-400">
+                  无需开启 GPU/CPU 实例，直接通过该账号的 Google Drive 权限创建一个原生 Colab 笔记本（.ipynb）。下次在 Colab 官网或本面板点击直链即可直接打开，修改模板后可一键覆盖同步。
+                </p>
+                <div>
+                  <label className="mb-1 block text-slate-400">目标 Google 账号</label>
+                  <select
+                    value={pubAccId}
+                    onChange={(e) => setPubAccId(e.target.value)}
+                    required
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-white"
+                  >
+                    {accounts.map((a) => {
+                      const hasLink = Boolean(publishTpl.colab_links?.[a.id]);
+                      return (
+                        <option key={a.id} value={a.id}>
+                          {a.email} {hasLink ? "（已关联 Colab 笔记本，默认覆盖同步）" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {pubAccId && publishTpl.colab_links?.[pubAccId] && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5">
+                    <div className="min-w-0">
+                      <div className="font-medium text-emerald-300">该账号已有对应 Colab 笔记本</div>
+                      <div className="truncate font-mono text-[11px] text-slate-300">
+                        {publishTpl.colab_links[pubAccId].filename} · 目录:{" "}
+                        {publishTpl.colab_links[pubAccId].folder_name || "MyDrive 根目录"}
+                      </div>
+                    </div>
+                    <a
+                      href={publishTpl.colab_links[pubAccId].colab_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
+                    >
+                      <ExternalLink className="h-3 w-3" /> 打开 Colab
+                    </a>
+                  </div>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-slate-400">Drive 文件夹名（留空=根目录）</label>
+                    <input
+                      value={pubFolder}
+                      onChange={(e) => setPubFolder(e.target.value)}
+                      placeholder="Colab Hub"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                    />
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      默认使用专属目录 Colab Hub，避免与原有 Colab Notebooks 重名冲突
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-slate-400">笔记本文件名（自动补 .ipynb）</label>
+                    <input
+                      value={pubFilename}
+                      onChange={(e) => setPubFilename(e.target.value)}
+                      placeholder="workflow.ipynb"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                    />
+                  </div>
+                </div>
+
+                {pubAccId && publishTpl.colab_links?.[pubAccId] && (
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={pubForceNew}
+                      onChange={(e) => setPubForceNew(e.target.checked)}
+                    />
+                    新建一份独立副本（不勾选则直接更新原 Colab 笔记本内容）
+                  </label>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-slate-400">
+                  将模板转换成标准 .ipynb 并写入已挂载 Google Drive 的运行中会话目录（默认直接写入原生的 MyDrive/Colab Notebooks）。
+                </p>
+                <div>
+                  <label className="mb-1 block text-slate-400">已挂载 Drive 的活跃会话</label>
+                  <select
+                    value={pubEndpoint}
+                    onChange={(e) => setPubEndpoint(e.target.value)}
+                    required
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-white"
+                  >
+                    {sessions.length === 0 && <option value="">当前无运行中会话</option>}
+                    {sessions.map((s) => (
+                      <option key={s.endpoint} value={s.endpoint}>
+                        {s.alias} ({s.endpoint} · {s.account_email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-slate-400">Drive 目标目录</label>
+                    <input
+                      value={pubMountedDir}
+                      onChange={(e) => setPubMountedDir(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-slate-400">笔记本文件名</label>
+                    <input
+                      value={pubFilename}
+                      onChange={(e) => setPubFilename(e.target.value)}
+                      placeholder="workflow.ipynb"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {publishErr && (
+              <div className="space-y-2 rounded-lg bg-rose-500/15 p-3 text-rose-300">
+                <div>{publishErr}</div>
+                <div className="flex flex-wrap gap-2">
+                  {publishMode === "drive_api" && sessions.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setPublishMode("mounted_drive");
+                        setPublishErr("");
+                      }}
+                    >
+                      改用「写入已挂载 Drive」
+                    </Button>
+                  )}
+                  <a
+                    href={`/api/v1/templates/${encodeURIComponent(publishTpl.id)}/download?as_notebook=true`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                  >
+                    <Download className="h-3.5 w-3.5" /> 下载 .ipynb 手动上传
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {publishResult && (
+              <div className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-emerald-200">
+                {publishResult.mode === "drive_api" ? (
+                  <>
+                    <div className="font-semibold">
+                      {publishResult.updated ? "已同步更新 Colab 笔记本！" : "已成功创建 Google Colab 笔记本！"}
+                    </div>
+                    <div className="break-all font-mono text-[11px] text-slate-300">{publishResult.colab_url}</div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <a
+                        href={publishResult.colab_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" /> 立即在 Colab 打开
+                      </a>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(publishResult.colab_url);
+                        }}
+                      >
+                        <Copy className="h-3.5 w-3.5" /> 复制链接
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-semibold">已写入已挂载的 Google Drive！</div>
+                    <div className="font-mono text-[11px] text-slate-300">/{publishResult.path}</div>
+                    <a
+                      href={publishResult.colab_home_url || "https://colab.research.google.com/"}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-emerald-300 underline"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" /> 打开 Google Colab 官网查看
+                    </a>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-1">
+              <a
+                href={`/api/v1/templates/${encodeURIComponent(publishTpl.id)}/download?as_notebook=true`}
+                className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+              >
+                <Download className="h-3.5 w-3.5" /> 仅下载 .ipynb 文件
+              </a>
+              <div className="flex gap-2">
+                <Button type="button" size="sm" variant="secondary" onClick={() => setPublishOpen(false)}>
+                  关闭
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={
+                    publishing ||
+                    (publishMode === "drive_api" ? !pubAccId : !pubEndpoint)
+                  }
+                >
+                  {publishing
+                    ? "处理中..."
+                    : publishMode === "drive_api"
+                    ? pubAccId && publishTpl.colab_links?.[pubAccId] && !pubForceNew
+                      ? "同步更新 Colab 笔记本"
+                      : "创建到 Google Colab"
+                    : "写入到已挂载 Drive"}
+                </Button>
+              </div>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       {/* Create / Edit Local Template Modal */}
       <Modal

@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import posixpath
 from typing import Any, Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import CodeTemplate
 from app.security import AuthPrincipal, get_current_principal, record_audit, require_write
+from app.services.colab_notebook import (
+    publish_template_to_colab,
+    save_template_to_mounted_drive,
+    template_to_ipynb_bytes,
+)
 from app.services.source_fetcher import (
     build_notebook_json,
     detect_file_kind,
@@ -62,6 +68,19 @@ class ImportTemplateSourceRequest(BaseModel):
     name: str | None = Field(default=None, max_length=128)
     description: str = Field(default="", max_length=2000)
     tags: list[str] = Field(default_factory=list)
+
+
+class PublishTemplateColabRequest(BaseModel):
+    google_account_id: str = Field(..., min_length=1)
+    folder_name: str = Field(default="Colab Hub", max_length=128)
+    filename: str | None = Field(default=None, max_length=255)
+    force_new: bool = False
+
+
+class SaveTemplateMountedDriveRequest(BaseModel):
+    endpoint: str = Field(..., min_length=1)
+    dir_path: str = Field(default="content/drive/MyDrive/Colab Notebooks", max_length=512)
+    filename: str | None = Field(default=None, max_length=255)
 
 
 def _default_filename(name: str, kind: str) -> str:
@@ -128,6 +147,7 @@ def serialize_template(tpl: CodeTemplate, *, include_content: bool = True) -> di
         "tags": tpl.tags or [],
         "setup_script_ref": tpl.setup_script_ref,
         "default_parameters": tpl.default_parameters or {},
+        "colab_links": tpl.colab_links or {},
         "source_origin": tpl.source_origin,
         "size": len(raw_content.encode("utf-8")),
         "cell_count": notebook_info["cell_count"] if notebook_info else None,
@@ -409,3 +429,136 @@ async def delete_template(
         details={"name": name},
     )
     return {"ok": True, "id": template_id}
+
+
+@router.get("/api/v1/templates/{template_id}/download")
+async def download_template(
+    template_id: str,
+    as_notebook: bool = Query(default=True),
+    _principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    tpl = await db.get(CodeTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+    if as_notebook or tpl.kind == "notebook":
+        filename, raw = template_to_ipynb_bytes(tpl)
+        media_type = "application/x-ipynb+json"
+    else:
+        filename = tpl.filename or _default_filename(tpl.name, tpl.kind)
+        raw = (tpl.content or "").encode("utf-8")
+        media_type = "text/plain; charset=utf-8"
+
+    ascii_fallback = "".join(c if (c.isascii() and c not in '"\\/') else "_" for c in filename) or "template.ipynb"
+    encoded_name = quote(filename, safe="")
+    return Response(
+        content=raw,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}"
+        },
+    )
+
+
+@router.post("/api/v1/templates/{template_id}/publish-colab")
+async def publish_template_colab_route(
+    template_id: str,
+    payload: PublishTemplateColabRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        res = await publish_template_to_colab(
+            db,
+            template_id=template_id,
+            google_account_id=payload.google_account_id,
+            folder_name=payload.folder_name,
+            filename=payload.filename,
+            force_new=payload.force_new,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(exc)) from exc
+
+    await record_audit(
+        db,
+        action="template.publish_colab",
+        principal=principal,
+        target_type="template",
+        target_id=template_id,
+        request=request,
+        details={
+            "google_account_id": payload.google_account_id,
+            "file_id": res["file_id"],
+            "filename": res["filename"],
+            "folder_name": res["folder_name"],
+            "updated": res["updated"],
+        },
+    )
+    return res
+
+
+@router.post("/api/v1/templates/{template_id}/save-mounted-drive")
+async def save_template_mounted_drive_route(
+    template_id: str,
+    payload: SaveTemplateMountedDriveRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        res = await save_template_to_mounted_drive(
+            db,
+            template_id=template_id,
+            endpoint=payload.endpoint,
+            dir_path=payload.dir_path,
+            filename=payload.filename,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(exc)) from exc
+
+    await record_audit(
+        db,
+        action="template.save_mounted_drive",
+        principal=principal,
+        target_type="template",
+        target_id=template_id,
+        request=request,
+        details={"endpoint": payload.endpoint, "path": res["path"]},
+    )
+    return res
+
+
+@router.delete("/api/v1/templates/{template_id}/colab-links/{account_id}")
+async def unlink_template_colab_link(
+    template_id: str,
+    account_id: str,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_write),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    tpl = await db.get(CodeTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+    links = dict(tpl.colab_links or {})
+    removed = links.pop(account_id, None)
+    tpl.colab_links = links
+    await db.commit()
+    await record_audit(
+        db,
+        action="template.unlink_colab",
+        principal=principal,
+        target_type="template",
+        target_id=template_id,
+        request=request,
+        details={"google_account_id": account_id, "removed": bool(removed)},
+    )
+    return {"ok": True, "removed": bool(removed), "colab_links": links}

@@ -364,6 +364,7 @@ async def fetch_source_preview(
             "content": text,
             "default_parameters": tpl.default_parameters or {},
             "setup_script_ref": tpl.setup_script_ref,
+            "colab_links": tpl.colab_links or {},
         }
         if kind == "notebook":
             result["notebook"] = extract_notebook_preview(text)
